@@ -107,6 +107,7 @@ jobs:
           rm certificate.p12
 
       - name: Build Tauri app
+        timeout-minutes: 10
         run: npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       # Notarize + staple the macOS DMG with Apple. Runs only on the macOS
