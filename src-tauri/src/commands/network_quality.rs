@@ -686,33 +686,15 @@ async fn traceroute_macos(target: &str, max_hops: u32) -> Result<TracerouteResul
 
 /// Validate hostname format to prevent command injection
 fn is_valid_hostname(hostname: &str) -> bool {
-    if hostname.is_empty() || hostname.len() > 253 {
-        return false;
-    }
-    // ASCII-only, dot/hyphen allowed.
-    if !hostname
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
-    {
-        return false;
-    }
-    // Each label must be non-empty, start/end with alphanumeric and contain
-    // no ".." — this also covers trailing '-' inside labels ("bad-.com").
-    let mut prev_end = 0usize;
-    for (i, b) in hostname.bytes().enumerate() {
-        if b == b'.' {
-            let label = &hostname[prev_end..i];
-            if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
-                return false;
-            }
-            prev_end = i + 1;
-        }
-    }
-    let last = &hostname[prev_end..];
-    if last.is_empty() || last.starts_with('-') || last.ends_with('-') {
-        return false;
-    }
-    true
+    hostname.len() <= 253
+        && hostname.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 #[cfg(test)]
@@ -822,12 +804,39 @@ mod tests {
     }
 
     #[test]
-    fn hostname_validation_rejects_unicode() {
-        assert!(is_valid_hostname("example.com"));
-        assert!(!is_valid_hostname("exämple.com"));
-        assert!(!is_valid_hostname("-bad.com"));
-        assert!(!is_valid_hostname("bad-.com"));
-        assert!(!is_valid_hostname("a..b"));
+    fn hostname_validation_checks_every_label() {
+        for host in ["a", "localhost", "example.com", "Node-1.a.2b"] {
+            assert!(is_valid_hostname(host), "{host:?}");
+        }
+        for host in [
+            "",
+            ".example",
+            "example.",
+            "a..b",
+            "-bad.com",
+            "bad-.com",
+            "example.-bad",
+            "example.bad-",
+            "exämple.com",
+            "bad_name",
+            "a b",
+            "host:80",
+            "a;b",
+        ] {
+            assert!(!is_valid_hostname(host), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn hostname_validation_checks_label_and_total_lengths() {
+        let label = "a".repeat(63);
+        assert!(is_valid_hostname(&label));
+        assert!(!is_valid_hostname(&format!("example.{label}a")));
+
+        let max_host = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(max_host.len(), 253);
+        assert!(is_valid_hostname(&max_host));
+        assert!(!is_valid_hostname(&format!("{max_host}b")));
     }
 
     #[test]
