@@ -2,6 +2,13 @@
 
 本文件记录 NetAssist 的所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.12] — 2026-12-17
+
+### 🐛 修复
+
+- Ping 和 Traceroute 现在会拒绝单段超过 63 字节的主机名。主机名总长上限仍为 253 字节，IPv4 和 IPv6 地址的校验方式不变（#82）。
+- 统一检查主机名的每一段，修复 Clippy 报错。新增长度边界、空段、非法字符和连字符位置的回归测试。
+
 ## [0.3.11] — 2026-12-17
 
 ### 🐛 修复
@@ -142,6 +149,9 @@
 
 - 修复流量监控页「只有实时流量有数字」：累计流量改用 OS 接口字节计数器 + 磁盘锚点（`traffic/anchors.json`），打开页面立即显示今日/本周/本月真实流量，并自动处理周期翻篇与接口重置（Wi-Fi 切换/重启）；流量告警与历史趋势图随之恢复。
 
+[0.3.12]: https://github.com/CacinieP/NetAssist/compare/v0.3.11...v0.3.12
+[0.3.11]: https://github.com/CacinieP/NetAssist/compare/v0.3.10...v0.3.11
+[0.3.10]: https://github.com/CacinieP/NetAssist/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/CacinieP/NetAssist/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/CacinieP/NetAssist/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/CacinieP/NetAssist/compare/v0.3.6...v0.3.7
