@@ -123,6 +123,7 @@ fn main() {
             commands::traffic_history::check_traffic_alerts,
             commands::dns::test_dns,
             commands::dns::get_dns_servers,
+            commands::dns::resolve_host_ips,
             commands::network_quality::ping,
             commands::network_quality::test_http_connectivity,
             commands::network_quality::traceroute,

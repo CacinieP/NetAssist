@@ -5,10 +5,57 @@ use std::str::FromStr;
 use std::time::Instant;
 use tokio::net::UdpSocket;
 
+/// Domains queried by the DNS probe. Reported in diagnostics so the UI can
+/// carry them to the Connections / Traffic pages as domain filters.
+pub(crate) const PROBE_DOMAINS: [&str; 3] = ["google.com", "cloudflare.com", "example.com"];
+
 /// Get system DNS servers
 #[tauri::command]
 pub async fn get_dns_servers() -> Result<Vec<String>, String> {
     crate::platform::get_dns_servers().map_err(|e| e.to_string())
+}
+
+/// Resolve a hostname to IP address strings using the system resolver.
+///
+/// Explicitly user-triggered: the Connections / Traffic pages call this to turn
+/// a diagnosis domain filter into IPs, so unlike passive connection sampling it
+/// performs an active DNS lookup. Time- and result-count-bounded.
+#[tauri::command]
+pub async fn resolve_host_ips(host: String) -> Result<Vec<String>, String> {
+    let host = host.trim().to_lowercase();
+    if host.is_empty()
+        || host.len() > 253
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\' || c == '@')
+    {
+        return Err("Invalid hostname".to_string());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![ip.to_string()]);
+    }
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        tokio::net::lookup_host((host.as_str(), 0)),
+    )
+    .await
+    .map_err(|_| "DNS resolution timed out".to_string())?
+    .map_err(|e| format!("DNS resolution failed: {}", e))?;
+    let mut ips: Vec<String> = Vec::new();
+    for addr in lookup {
+        let ip = addr.ip().to_string();
+        if !ips.contains(&ip) {
+            ips.push(ip);
+            if ips.len() >= 16 {
+                break;
+            }
+        }
+    }
+    if ips.is_empty() {
+        Err("No addresses returned".to_string())
+    } else {
+        Ok(ips)
+    }
 }
 
 /// Test DNS server response time using actual DNS queries
@@ -51,11 +98,8 @@ pub async fn test_dns(server: String) -> Result<DNSStats, String> {
     let mut successful_queries = 0u64;
     let total_queries = 5u64;
 
-    // Test domains to query
-    let test_domains = ["google.com", "cloudflare.com", "example.com"];
-
     for i in 0..total_queries {
-        let domain = test_domains[i as usize % test_domains.len()];
+        let domain = PROBE_DOMAINS[(i as usize) % PROBE_DOMAINS.len()];
 
         match perform_dns_query(server_addr, domain).await {
             Ok(latency) => {

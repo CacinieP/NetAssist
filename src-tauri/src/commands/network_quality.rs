@@ -36,6 +36,10 @@ pub struct PingResult {
 /// Shared HTTP evidence returned by both the dashboard and overall status.
 pub type HttpConnectivityResult = crate::models::network::HttpProbeResult;
 
+/// Default HTTPS target used by the Emergency Kit connectivity check. Shared
+/// with diagnostics so reported domain targets stay in sync.
+pub(crate) const DEFAULT_HTTP_PROBE_URL: &str = "https://www.google.com";
+
 /// All diagnostic HTTP requests bypass HTTP/system proxies. VPN/TUN routing
 /// remains controlled by the OS. Redirects are not followed so a response is
 /// evidence about the requested target, and cannot redirect into a private LAN.
@@ -115,7 +119,7 @@ pub(crate) async fn probe_http(
 /// application, address family, or internet destination is working.
 #[tauri::command]
 pub async fn test_http_connectivity(url: Option<String>) -> Result<HttpConnectivityResult, String> {
-    let url = url.unwrap_or_else(|| "https://www.google.com".to_string());
+    let url = url.unwrap_or_else(|| DEFAULT_HTTP_PROBE_URL.to_string());
     let start = std::time::Instant::now();
     let mut result = match timeout(Duration::from_secs(5), test_http_target(&url)).await {
         Ok(result) => result?,

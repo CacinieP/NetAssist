@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef } from "react";
+import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { documentDir, join } from "@tauri-apps/api/path";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
-import { Activity, AlertTriangle, CheckCircle, XCircle, X, Wrench, Clock, RefreshCw, Settings, Network, FileDown, ChevronDown, Square, Undo2, Info } from "lucide-react";
+import { Activity, AlertTriangle, CheckCircle, XCircle, X, Wrench, Clock, RefreshCw, Settings, Network, Cable, FileDown, ChevronDown, Square, Undo2, Info } from "lucide-react";
 import { invokeErrorMessage } from "../../utils/errors";
 import {
   CHECK_KEYS,
@@ -13,6 +14,7 @@ import {
   isStale,
   problemCount,
   type CheckKey,
+  type DiagnosticResult,
   type DiagnosticStatus,
   type RepairAction,
   type RepairCapability,
@@ -20,6 +22,19 @@ import {
 } from "../../utils/emergency";
 import { useEmergencyStore } from "../../store/emergencyStore";
 import { useSettingsStore } from "../../store/settingsStore";
+import {
+  extractDiagnosticTargets,
+  isFilterEmpty,
+  serializeFilters,
+  type DiagnosticFilterSet,
+} from "../../utils/diagnosticFilters";
+import { matchingConnectionPids, type ConnectionForFilter } from "../../utils/connectionFilters";
+
+interface RelatedPidsState {
+  resultRef: DiagnosticResult;
+  byKey: Record<string, number[]>;
+  names: Record<number, string>;
+}
 
 interface FixHistory {
   timestamp: number;
@@ -88,6 +103,10 @@ export default function EmergencyKit() {
   const [expandedDetails, setExpandedDetails] = useState<Set<string>>(new Set());
   // Re-render periodically so the "may be outdated" note appears on its own.
   const [now, setNow] = useState(() => Date.now());
+  const navigate = useNavigate();
+  // Live PIDs derived from the current connection snapshot for each item's
+  // IP targets (passive; no DNS queries). Null until loaded / when unavailable.
+  const [relatedPids, setRelatedPids] = useState<RelatedPidsState | null>(null);
 
   const fixTitle = (fixType: string) => t(`emergency.fix.${historyFixType(fixType)}.title`, { defaultValue: fixType });
   const fixMessage = (fixType: string) => t(`emergency.fix.${historyFixType(fixType)}.msg`, { defaultValue: "" });
@@ -105,6 +124,44 @@ export default function EmergencyKit() {
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, []);
+
+  // Enrich diagnostic items with PIDs that currently own connections to the
+  // item's IP targets. Best effort: IP/domain links work without this, and a
+  // denied/slow connection listing only means no PID chips are shown.
+  useEffect(() => {
+    if (!result) {
+      setRelatedPids(null);
+      return;
+    }
+    const currentResult = result;
+    let cancelled = false;
+    setRelatedPids(null);
+    const items: Array<{ key: CheckKey; ips: string[] }> = CHECK_KEYS.map((key) => ({
+      key,
+      ips: extractDiagnosticTargets(currentResult[key].details).ips,
+    }));
+    void invoke<ConnectionForFilter[]>("get_active_connections")
+      .then((conns) => {
+        if (cancelled) return;
+        const byKey: Record<string, number[]> = {};
+        const names: Record<number, string> = {};
+        for (const conn of conns) {
+          if (conn.pid > 0 && conn.process_name && !names[conn.pid]) {
+            names[conn.pid] = conn.process_name;
+          }
+        }
+        for (const { key, ips } of items) {
+          byKey[key] = matchingConnectionPids(conns, { ips, domains: [], pids: [] }).slice(0, 20);
+        }
+        setRelatedPids({ resultRef: currentResult, byKey, names });
+      })
+      .catch((err) => {
+        console.debug("Failed to enrich diagnostic PIDs from active connections:", err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [result]);
 
   // Export the latest diagnostic report to a JSON file chosen by the user.
   const exportReport = async () => {
@@ -351,6 +408,8 @@ export default function EmergencyKit() {
     ? t("emergency.diagnosis_progress", { done: doneChecks, total: CHECK_KEYS.length })
     : diagnosingStep;
   const busy = isDiagnosing || autoFixing || fixing !== null;
+  const activeRelated =
+    result && relatedPids && relatedPids.resultRef === result ? relatedPids : null;
   const dnsTargets = [primary_dns, secondary_dns].filter(Boolean).join(" / ");
   const hints = result?.hints ?? [];
 
@@ -551,6 +610,20 @@ export default function EmergencyKit() {
             {CHECK_KEYS.map(key => {
               const item = result[key];
               const open = expandedDetails.has(key);
+              const baseTargets = extractDiagnosticTargets(item.details);
+              const pids = activeRelated?.byKey[key] ?? [];
+              const targets: DiagnosticFilterSet = {
+                ips: baseTargets.ips,
+                domains: baseTargets.domains,
+                pids,
+              };
+              const hasTargets = !isFilterEmpty(targets);
+              const query = serializeFilters(targets);
+              const goTo = (path: "/connections" | "/traffic") => {
+                if (!hasTargets) return;
+                navigate(`${path}?${query}`);
+              };
+              const processName = (pid: number) => activeRelated?.names[pid];
               const extra = key === "ip_configuration" && (
                 <div className="ml-7 mt-2 p-2 bg-gray-50 dark:bg-gray-700/50 rounded text-sm">
                   {item.details.local_ipv4 && (
@@ -569,24 +642,74 @@ export default function EmergencyKit() {
               );
               return (
                 <div key={key} className="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden">
-                  <button
-                    onClick={() => toggleDetail(key)}
-                    className="w-full flex items-center justify-between p-3 hover:bg-gray-50 dark:hover:bg-gray-700/50 transition-colors"
-                  >
-                    <div className="flex items-center gap-2">
-                      {renderStatusIcon(item.status)}
-                      <span className="font-medium text-gray-800 dark:text-gray-100">{t(CHECK_LABEL_KEYS[key])}</span>
+                  <div className="flex flex-wrap items-center gap-2 p-3">
+                    <button
+                      onClick={() => toggleDetail(key)}
+                      aria-expanded={open}
+                      className="flex-1 min-w-[200px] flex items-center justify-between gap-2 text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        {renderStatusIcon(item.status)}
+                        <span className="font-medium text-gray-800 dark:text-gray-100">{t(CHECK_LABEL_KEYS[key])}</span>
+                      </span>
+                      <span className="flex items-center gap-2">
+                        {getStatusBadge(item.status)}
+                        <span className="text-xs text-gray-500 dark:text-gray-400">{formatDuration(item.duration_ms)}</span>
+                        <ChevronDown className={`w-4 h-4 text-gray-400 transition-transform ${open ? "rotate-180" : ""}`} />
+                      </span>
+                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => goTo("/connections")}
+                        disabled={!hasTargets}
+                        title={hasTargets ? t("emergency.goto_connections_hint") : t("emergency.filter_none")}
+                        className="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 rounded-md hover:bg-blue-50 dark:hover:bg-blue-900/30 hover:text-blue-600 hover:border-blue-300 transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1"
+                      >
+                        <Cable className="w-3.5 h-3.5" />
+                        {t("emergency.goto_connections")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => goTo("/traffic")}
+                        disabled={!hasTargets}
+                        title={hasTargets ? t("emergency.goto_traffic_hint") : t("emergency.filter_none")}
+                        className="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 rounded-md hover:bg-blue-50 dark:hover:bg-blue-900/30 hover:text-blue-600 hover:border-blue-300 transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1"
+                      >
+                        <Network className="w-3.5 h-3.5" />
+                        {t("emergency.goto_traffic")}
+                      </button>
                     </div>
-                    <div className="flex items-center gap-2">
-                      {getStatusBadge(item.status)}
-                      <span className="text-xs text-gray-500 dark:text-gray-400">{formatDuration(item.duration_ms)}</span>
-                      <ChevronDown className={`w-4 h-4 text-gray-400 transition-transform ${open ? "rotate-180" : ""}`} />
-                    </div>
-                  </button>
+                  </div>
                   {open && (
                     <div className="px-3 pb-3">
                       <p className="text-sm text-gray-600 dark:text-gray-300 ml-7">{item.message}</p>
                       {extra}
+                      <div className="ml-7 mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="text-gray-500 dark:text-gray-400">{t("emergency.filter_targets")}：</span>
+                        {targets.ips.map((ip) => (
+                          <span key={`ip-${ip}`} className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-900/30 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 font-mono">
+                            {t("emergency.filter_kind_ip")} {ip}
+                          </span>
+                        ))}
+                        {targets.domains.map((domain) => (
+                          <span key={`domain-${domain}`} className="px-1.5 py-0.5 rounded bg-purple-50 dark:bg-purple-900/30 border border-purple-200 dark:border-purple-800 text-purple-700 dark:text-purple-300 font-mono">
+                            {t("emergency.filter_kind_domain")} {domain}
+                          </span>
+                        ))}
+                        {targets.pids.map((pid) => (
+                          <span key={`pid-${pid}`} className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 font-mono">
+                            {t("emergency.filter_kind_pid")} {pid}
+                            {processName(pid) ? ` · ${processName(pid)}` : ""}
+                          </span>
+                        ))}
+                        {!hasTargets && (
+                          <span className="text-gray-400 dark:text-gray-500">{t("emergency.filter_none")}</span>
+                        )}
+                        {pids.length > 0 && (
+                          <span className="text-gray-400 dark:text-gray-500">{t("emergency.filter_pid_hint")}</span>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>

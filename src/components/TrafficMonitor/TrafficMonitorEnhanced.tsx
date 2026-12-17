@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import { useSearchParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
@@ -12,6 +13,21 @@ import type { AlertStatus } from "../../utils/trafficAlerts";
 import { formatAppSpeed as appSpeed, formatAppBytes as appBytes, trafficExportMetadata } from "../../utils/trafficPresentation";
 import { useSettingsStore } from "../../store/settingsStore";
 import HistoryTrendChart, { type TrafficHistory } from "./HistoryTrendChart";
+import DiagnosticFilterBar from "../DiagnosticFilterBar";
+import {
+  isFilterEmpty,
+  parseFilters,
+  serializeFilters,
+  type DiagnosticFilterSet,
+} from "../../utils/diagnosticFilters";
+import {
+  matchesTrafficApp,
+  matchingConnectionPids,
+  type ConnectionForFilter,
+} from "../../utils/connectionFilters";
+import { resolveDomainIps } from "../../utils/hostResolver";
+
+const NO_PIDS: number[] = [];
 
 /** Local-time "YYYY-MM-DD HH:mm:ss" for export rows (no locale commas). */
 function formatLocalTimestamp(ms: number): string {
@@ -392,6 +408,21 @@ export default function TrafficMonitorEnhanced() {
   const [alertsError, setAlertsError] = useState<string | null>(null);
 
   const [searchTerm, setSearchTerm] = useState("");
+  // Diagnostic filter criteria arrive through URL query parameters
+  // (ip / domain / pid) from the Emergency Kit.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filters = useMemo(() => parseFilters(searchParams), [searchParams]);
+  const filterKey = serializeFilters(filters);
+  const hasDiagnosticFilter = !isFilterEmpty(filters);
+  const needsConnectionLookup = filters.ips.length > 0 || filters.domains.length > 0;
+  const [connectionLookup, setConnectionLookup] = useState<{
+    key: string;
+    pids: number[];
+    connectionCount: number;
+    domainErrors: Record<string, string>;
+    error: string | null;
+  } | null>(null);
+  const [lookupLoading, setLookupLoading] = useState(false);
   const [historyHours, setHistoryHours] = useState<number>(1);
   const [period, setPeriod] = useState<Period>("day");
   const [exportPeriod, setExportPeriod] = useState<ExportPeriod>("day");
@@ -498,10 +529,67 @@ export default function TrafficMonitorEnhanced() {
     return () => alertsPoller.stop();
   }, [alertsPoller]);
 
+  // Traffic rows are per-process: map IP / domain criteria to PIDs through the
+  // current connection snapshot once per filter change (and only when asked).
+  useEffect(() => {
+    if (!needsConnectionLookup) {
+      setConnectionLookup(null);
+      setLookupLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLookupLoading(true);
+    setConnectionLookup(null);
+    void (async () => {
+      let domainIps: Record<string, string[]> = {};
+      let domainErrors: Record<string, string> = {};
+      let pids: number[] = [];
+      let connectionCount = 0;
+      let error: string | null = null;
+      try {
+        if (filters.domains.length > 0) {
+          const resolved = await resolveDomainIps(filters.domains);
+          domainIps = resolved.map;
+          domainErrors = resolved.failed;
+        }
+        const conns = await invoke<ConnectionForFilter[]>("get_active_connections");
+        if (cancelled) return;
+        connectionCount = conns.length;
+        pids = matchingConnectionPids(
+          conns,
+          { ips: filters.ips, domains: filters.domains, pids: [] },
+          domainIps
+        );
+      } catch (err) {
+        error = String(err ?? "获取活动连接失败");
+      }
+      if (cancelled) return;
+      setConnectionLookup({
+        key: filterKey,
+        pids,
+        connectionCount,
+        domainErrors,
+        error,
+      });
+      setLookupLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // filterKey captures every ip/domain change from the URL.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filterKey, needsConnectionLookup]);
+
+  const currentLookup = connectionLookup && connectionLookup.key === filterKey ? connectionLookup : null;
+  const lookupPending = needsConnectionLookup && (lookupLoading || !currentLookup);
+  const derivedPids = currentLookup ? currentLookup.pids : NO_PIDS;
+
   // Filter and sort apps
   const filteredAndSortedApps = useMemo(() => {
     let result = apps.filter(app =>
-      app.name.toLowerCase().includes(searchTerm.toLowerCase())
+      app.name.toLowerCase().includes(searchTerm.toLowerCase()) &&
+      !lookupPending &&
+      matchesTrafficApp(app, filters, derivedPids)
     );
 
     result.sort((a, b) => {
@@ -535,7 +623,7 @@ export default function TrafficMonitorEnhanced() {
     });
 
     return result;
-  }, [apps, searchTerm, sortField, sortOrder]);
+  }, [apps, searchTerm, sortField, sortOrder, filters, lookupPending, derivedPids]);
 
   // Calculate totals
   const totals = useMemo(() => {
@@ -806,6 +894,31 @@ export default function TrafficMonitorEnhanced() {
     setShowDetailsModal(true);
   };
 
+  const applyFilters = (next: DiagnosticFilterSet) => {
+    const query = serializeFilters(next);
+    setSearchParams(query ? new URLSearchParams(query) : {}, { replace: true });
+  };
+
+  const diagnosticFilterStatus = (() => {
+    if (!needsConnectionLookup) return null;
+    if (lookupPending) return <span>正在根据 IP / 域名匹配活动连接…</span>;
+    if (currentLookup?.error) {
+      return <span className="text-amber-600 dark:text-amber-400">获取活动连接失败：{currentLookup.error}</span>;
+    }
+    const parts: string[] = [
+      `活动连接 ${currentLookup?.connectionCount ?? 0} 条，匹配进程 ${derivedPids.length} 个`,
+    ];
+    for (const [domain, failure] of Object.entries(currentLookup?.domainErrors ?? {})) {
+      parts.push(`域名 ${domain} 解析失败：${failure}`);
+    }
+    if ((currentLookup?.connectionCount ?? 0) === 0) {
+      parts.push("未读取到活动连接（可能权限不足）");
+    } else if (derivedPids.length === 0) {
+      parts.push("当前没有连接匹配该 IP / 域名");
+    }
+    return <span>{parts.join("；")}</span>;
+  })();
+
   return (
     <div className="p-6 space-y-6">
       <ToastComponent />
@@ -922,12 +1035,29 @@ export default function TrafficMonitorEnhanced() {
           </div>
         </div>
 
+        {hasDiagnosticFilter && (
+          <div className="px-4 pt-3">
+            <DiagnosticFilterBar
+              filters={filters}
+              onChange={applyFilters}
+              extra={diagnosticFilterStatus}
+              hint="流量按进程统计：IP / 域名条件会通过当前活动连接映射到进程（PID），与 PID 条件共同筛选（满足任一即匹配）。"
+            />
+          </div>
+        )}
+
         <AppTableHeader field={sortField} order={sortOrder} onSort={handleSort} />
 
         {/* Virtual Scrolled List (simplified) */}
         <div className="max-h-[500px] overflow-y-auto">
           {filteredAndSortedApps.length === 0 ? (
-            <div className="text-center text-gray-500 dark:text-gray-400 py-10">未找到进程</div>
+            <div className="text-center text-gray-500 dark:text-gray-400 py-10">
+              {hasDiagnosticFilter
+                ? lookupPending
+                  ? "正在匹配活动连接…"
+                  : "没有符合筛选条件的进程"
+                : "未找到进程"}
+            </div>
           ) : (
             <>
               {filteredAndSortedApps.map((app, index) => {

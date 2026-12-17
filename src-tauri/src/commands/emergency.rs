@@ -10,6 +10,38 @@ use tokio::time::{timeout, Duration};
 /// authorization dialog.
 const FIX_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Attach navigation targets to a diagnostic item so the UI can hand them to
+/// the Connections / Traffic pages as filters. Order-preserving dedupe; blank
+/// entries are dropped. PIDs are added live by the frontend from active
+/// connections because they are not known until the user follows a target.
+fn with_targets(
+    mut item: DiagnosticItem,
+    ips: Vec<String>,
+    domains: Vec<String>,
+) -> DiagnosticItem {
+    let mut clean_ips: Vec<String> = Vec::new();
+    for ip in ips {
+        let ip = ip.trim().to_string();
+        if !ip.is_empty() && !clean_ips.contains(&ip) {
+            clean_ips.push(ip);
+        }
+    }
+    let mut clean_domains: Vec<String> = Vec::new();
+    for domain in domains {
+        let domain = domain.trim().to_lowercase();
+        if !domain.is_empty() && !clean_domains.contains(&domain) {
+            clean_domains.push(domain);
+        }
+    }
+    if let serde_json::Value::Object(map) = &mut item.details {
+        map.insert(
+            "targets".to_string(),
+            serde_json::json!({ "ips": clean_ips, "domains": clean_domains }),
+        );
+    }
+    item
+}
+
 /// Apply a quick fix action
 /// Accepts snake_case format matching RepairType serialization
 ///
@@ -392,14 +424,19 @@ async fn check_network_connectivity() -> DiagnosticItem {
         .flatten();
 
     let Some(gw) = gateway else {
-        return DiagnosticItem {
-            status: DiagnosticStatus::Fail,
-            message: "未检测到默认网关（可能尚未连接到任何网络）".to_string(),
-            details: serde_json::json!({ "gateway": null, "gateway_reachable": false }),
-            duration_ms: start.elapsed().as_millis() as u64,
-        };
+        return with_targets(
+            DiagnosticItem {
+                status: DiagnosticStatus::Fail,
+                message: "未检测到默认网关（可能尚未连接到任何网络）".to_string(),
+                details: serde_json::json!({ "gateway": null, "gateway_reachable": false }),
+                duration_ms: start.elapsed().as_millis() as u64,
+            },
+            Vec::new(),
+            Vec::new(),
+        );
     };
     let gw_label = gw.ping_target();
+    let gateway_ip = gw.addr.to_string();
 
     let gateway_probe = if ping_with_timeout(gw_label.clone(), Duration::from_secs(4)).await {
         Some("icmp")
@@ -417,16 +454,20 @@ async fn check_network_connectivity() -> DiagnosticItem {
     };
 
     if gateway_probe.is_none() {
-        return DiagnosticItem {
-            status: DiagnosticStatus::Fail,
-            message: format!("无法连接到网关 {}（ICMP 与 TCP 均无响应）", gw_label),
-            details: serde_json::json!({
-                "gateway": gw_label,
-                "interface": gw.interface,
-                "gateway_reachable": false,
-            }),
-            duration_ms: start.elapsed().as_millis() as u64,
-        };
+        return with_targets(
+            DiagnosticItem {
+                status: DiagnosticStatus::Fail,
+                message: format!("无法连接到网关 {}（ICMP 与 TCP 均无响应）", gw_label),
+                details: serde_json::json!({
+                    "gateway": gw_label,
+                    "interface": gw.interface,
+                    "gateway_reachable": false,
+                }),
+                duration_ms: start.elapsed().as_millis() as u64,
+            },
+            vec![gateway_ip.clone()],
+            Vec::new(),
+        );
     }
 
     let internet = if ping_with_timeout("8.8.8.8".to_string(), Duration::from_secs(5)).await {
@@ -462,12 +503,16 @@ async fn check_network_connectivity() -> DiagnosticItem {
                 .to_string(),
         ),
     };
-    DiagnosticItem {
-        status,
-        message,
-        details,
-        duration_ms: start.elapsed().as_millis() as u64,
-    }
+    with_targets(
+        DiagnosticItem {
+            status,
+            message,
+            details,
+            duration_ms: start.elapsed().as_millis() as u64,
+        },
+        vec![gateway_ip, "8.8.8.8".to_string()],
+        Vec::new(),
+    )
 }
 
 /// Ping one destination on the blocking thread pool and report success
@@ -520,42 +565,62 @@ async fn check_ip_configuration() -> DiagnosticItem {
             let has_local_ipv4 = info.local_ipv4.is_some();
             let has_local_ipv6 = info.local_ipv6.is_some();
             if has_local_ipv4 || has_local_ipv6 {
-                DiagnosticItem {
-                    status: DiagnosticStatus::Pass,
-                    message: "IP地址配置正常".to_string(),
-                    details: serde_json::json!({
-                        "local_ipv4": info.local_ipv4,
-                        "local_ipv6": info.local_ipv6,
-                        "dual_stack": info.dual_stack_enabled
-                    }),
-                    duration_ms: start.elapsed().as_millis() as u64,
-                }
+                let targets: Vec<String> = [info.local_ipv4.clone(), info.local_ipv6.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                with_targets(
+                    DiagnosticItem {
+                        status: DiagnosticStatus::Pass,
+                        message: "IP地址配置正常".to_string(),
+                        details: serde_json::json!({
+                            "local_ipv4": info.local_ipv4,
+                            "local_ipv6": info.local_ipv6,
+                            "dual_stack": info.dual_stack_enabled
+                        }),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    },
+                    targets,
+                    Vec::new(),
+                )
             } else {
-                DiagnosticItem {
-                    status: DiagnosticStatus::Fail,
-                    message: "未检测到有效的本地IP地址".to_string(),
-                    details: serde_json::json!({}),
-                    duration_ms: start.elapsed().as_millis() as u64,
-                }
+                with_targets(
+                    DiagnosticItem {
+                        status: DiagnosticStatus::Fail,
+                        message: "未检测到有效的本地IP地址".to_string(),
+                        details: serde_json::json!({}),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                )
             }
         }
         Ok(Err(e)) => {
             tracing::warn!("IP info check failed: {}", e);
-            DiagnosticItem {
-                status: DiagnosticStatus::Warning,
-                message: "IP信息检测异常".to_string(),
-                details: serde_json::json!({ "error": e }),
-                duration_ms: start.elapsed().as_millis() as u64,
-            }
+            with_targets(
+                DiagnosticItem {
+                    status: DiagnosticStatus::Warning,
+                    message: "IP信息检测异常".to_string(),
+                    details: serde_json::json!({ "error": e }),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                },
+                Vec::new(),
+                Vec::new(),
+            )
         }
         Err(_) => {
             tracing::warn!("IP info check timed out after 10 seconds");
-            DiagnosticItem {
-                status: DiagnosticStatus::Warning,
-                message: "IP信息检测超时".to_string(),
-                details: serde_json::json!({ "timeout": true }),
-                duration_ms: start.elapsed().as_millis() as u64,
-            }
+            with_targets(
+                DiagnosticItem {
+                    status: DiagnosticStatus::Warning,
+                    message: "IP信息检测超时".to_string(),
+                    details: serde_json::json!({ "timeout": true }),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                },
+                Vec::new(),
+                Vec::new(),
+            )
         }
     }
 }
@@ -618,6 +683,12 @@ async fn check_dns_resolution() -> DiagnosticItem {
         tokio::join!(probe_dns(&target), probe_dns(CONTROL_DNS))
     };
 
+    let mut dns_targets: Vec<String> = vec![target.clone(), CONTROL_DNS.to_string()];
+    dns_targets.extend(system_servers.iter().cloned());
+    let dns_domains: Vec<String> = crate::commands::dns::PROBE_DOMAINS
+        .iter()
+        .map(|domain| domain.to_string())
+        .collect();
     let details = serde_json::json!({
         "server": target,
         "server_source": source,
@@ -662,12 +733,16 @@ async fn check_dns_resolution() -> DiagnosticItem {
         ),
     };
 
-    DiagnosticItem {
-        status,
-        message,
-        details,
-        duration_ms: start.elapsed().as_millis() as u64,
-    }
+    with_targets(
+        DiagnosticItem {
+            status,
+            message,
+            details,
+            duration_ms: start.elapsed().as_millis() as u64,
+        },
+        dns_targets,
+        dns_domains,
+    )
 }
 
 /// Check network quality
@@ -678,6 +753,19 @@ async fn check_dns_resolution() -> DiagnosticItem {
 /// failure.
 async fn check_network_quality() -> DiagnosticItem {
     let start = std::time::Instant::now();
+    let https_host = crate::commands::network_quality::DEFAULT_HTTP_PROBE_URL
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let quality_domains = if https_host.is_empty() {
+        Vec::new()
+    } else {
+        vec![https_host]
+    };
+    let quality_ips = || vec!["8.8.8.8".to_string()];
 
     if let Ok(ping_result) =
         crate::commands::network_quality::ping("8.8.8.8".to_string(), false).await
@@ -693,19 +781,23 @@ async fn check_network_quality() -> DiagnosticItem {
                 DiagnosticStatus::Fail
             };
 
-            return DiagnosticItem {
-                status: quality,
-                message: format!(
-                    "网络质量: {:.1}ms, 丢包{:.1}%",
-                    ping_result.avg_latency_ms, ping_result.packet_loss_percent
-                ),
-                details: serde_json::json!({
-                    "method": "icmp",
-                    "latency_ms": ping_result.avg_latency_ms,
-                    "packet_loss_percent": ping_result.packet_loss_percent
-                }),
-                duration_ms: start.elapsed().as_millis() as u64,
-            };
+            return with_targets(
+                DiagnosticItem {
+                    status: quality,
+                    message: format!(
+                        "网络质量: {:.1}ms, 丢包{:.1}%",
+                        ping_result.avg_latency_ms, ping_result.packet_loss_percent
+                    ),
+                    details: serde_json::json!({
+                        "method": "icmp",
+                        "latency_ms": ping_result.avg_latency_ms,
+                        "packet_loss_percent": ping_result.packet_loss_percent
+                    }),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                },
+                quality_ips(),
+                quality_domains.clone(),
+            );
         }
     }
 
@@ -733,12 +825,16 @@ async fn check_network_quality() -> DiagnosticItem {
             serde_json::json!({ "icmp_reachable": false, "http_reachable": false }),
         ),
     };
-    DiagnosticItem {
-        status: DiagnosticStatus::Warning,
-        message,
-        details,
-        duration_ms: start.elapsed().as_millis() as u64,
-    }
+    with_targets(
+        DiagnosticItem {
+            status: DiagnosticStatus::Warning,
+            message,
+            details,
+            duration_ms: start.elapsed().as_millis() as u64,
+        },
+        quality_ips(),
+        quality_domains,
+    )
 }
 
 /// Platform-specific description of what "reset network stack" actually does.

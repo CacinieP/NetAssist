@@ -1,9 +1,19 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useSearchParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { useNetworkData } from "../../hooks/useNetworkData";
 import { useSettingsStore } from "../../store/settingsStore";
 import GeoIPLocation from "../Dashboard/GeoIPLocation";
+import DiagnosticFilterBar from "../DiagnosticFilterBar";
 import { probeDescription, probeLimitations } from "../../utils/diagnostics";
+import {
+  isFilterEmpty,
+  parseFilters,
+  serializeFilters,
+  type DiagnosticFilterSet,
+} from "../../utils/diagnosticFilters";
+import { matchesConnection } from "../../utils/connectionFilters";
+import { resolveDomainIps } from "../../utils/hostResolver";
 
 interface ConnectionInfo {
   pid: number;
@@ -16,6 +26,15 @@ interface ConnectionInfo {
   state: string;
 }
 
+const DISPLAY_LIMIT = 100;
+
+interface DomainState {
+  key: string;
+  map: Record<string, string[]>;
+  failed: Record<string, string>;
+  resolving: boolean;
+}
+
 export default function ConnectionManager() {
   const [connections, setConnections] = useState<ConnectionInfo[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -23,9 +42,45 @@ export default function ConnectionManager() {
   const [error, setError] = useState<string | null>(null);
   const { settings } = useSettingsStore();
 
-  // IP info comes from the app-level shared poll (owned by App.tsx). This
-  // page previously called get_ip_info (with GeoIP) on its own 3s timer,
-  // i.e. a public-IP + GeoIP HTTP request every 3 seconds.
+  // Filters handed over from the Emergency Kit (or any future deep link) live
+  // in the URL so they survive refreshes and can be shared as a link.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filters = useMemo(() => parseFilters(searchParams), [searchParams]);
+  const filterKey = serializeFilters(filters);
+  const hasFilters = !isFilterEmpty(filters);
+
+  const [domainState, setDomainState] = useState<DomainState>({
+    key: "",
+    map: {},
+    failed: {},
+    resolving: false,
+  });
+
+  // Domain criteria are explicit: they only trigger DNS resolution when the
+  // user has actually applied a domain filter (never during passive polling).
+  useEffect(() => {
+    if (filters.domains.length === 0) {
+      setDomainState({ key: filterKey, map: {}, failed: {}, resolving: false });
+      return;
+    }
+    let cancelled = false;
+    setDomainState({ key: filterKey, map: {}, failed: {}, resolving: true });
+    void resolveDomainIps(filters.domains).then(({ map, failed }) => {
+      if (!cancelled) setDomainState({ key: filterKey, map, failed, resolving: false });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // filterKey captures every domain change from the URL.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filterKey]);
+
+  const currentDomainState: DomainState =
+    domainState.key === filterKey
+      ? domainState
+      : { key: filterKey, map: {}, failed: {}, resolving: filters.domains.length > 0 };
+
+  // IP address info comes from the app-level shared poll (owned by App.tsx).
   const { ipInfo, loading: ipLoading, ipError, geoipQueried, lastCheckedAt, stale, hasRun } = useNetworkData();
   const geoOptions = { enabled: settings.show_geoip, loading: ipLoading, error: ipError, hasQueried: geoipQueried };
 
@@ -40,8 +95,10 @@ export default function ConnectionManager() {
       setError(null);
       const conns = await invoke<ConnectionInfo[]>("get_active_connections");
       if (seq !== requestSeq.current) return; // stale response
+      // Keep the full snapshot so filters can find targets beyond the first
+      // 100 rows; rendering is still capped by DISPLAY_LIMIT below.
       setTotalCount(conns.length);
-      setConnections(conns.slice(0, 100)); // Limit display to 100 for performance
+      setConnections(conns);
     } catch (err) {
       if (seq !== requestSeq.current) return;
       // Tauri rejects invoke() with a string, NOT an Error instance — the old
@@ -64,6 +121,16 @@ export default function ConnectionManager() {
 
     return () => clearInterval(interval);
   }, [fetchConnections, settings.refresh_interval_secs]);
+
+  const filteredConnections = connections.filter((conn) =>
+    matchesConnection(conn, filters, currentDomainState.map)
+  );
+  const visibleConnections = filteredConnections.slice(0, DISPLAY_LIMIT);
+
+  const applyFilters = (next: DiagnosticFilterSet) => {
+    const query = serializeFilters(next);
+    setSearchParams(query ? new URLSearchParams(query) : {}, { replace: true });
+  };
 
   return (
     <div className="p-6 space-y-6">
@@ -123,9 +190,11 @@ export default function ConnectionManager() {
           <div className="flex items-center gap-2">
             <h3 className="text-sm font-medium text-gray-700 dark:text-gray-200">活跃连接</h3>
             <span className="text-green-600 text-sm">✅ 正常</span>
-            <span className="text-gray-500 dark:text-gray-400 text-sm">({totalCount}个)</span>
-            {totalCount > 100 && (
-              <span className="text-xs text-orange-600">显示前100个</span>
+            <span className="text-gray-500 dark:text-gray-400 text-sm">
+              ({totalCount}个{hasFilters ? `，匹配 ${filteredConnections.length} 个` : ""})
+            </span>
+            {filteredConnections.length > DISPLAY_LIMIT && (
+              <span className="text-xs text-orange-600">显示前{DISPLAY_LIMIT}个</span>
             )}
           </div>
           <div className="flex gap-2">
@@ -139,11 +208,54 @@ export default function ConnectionManager() {
           </div>
         </div>
 
+        {hasFilters && (
+          <div className="mb-3">
+            <DiagnosticFilterBar
+              filters={filters}
+              onChange={applyFilters}
+              extra={
+                filters.domains.length > 0 ? (
+                  <>
+                    {currentDomainState.resolving && <span>正在通过系统 DNS 解析域名…</span>}
+                    {!currentDomainState.resolving &&
+                      filters.domains.map((domain) => {
+                        const resolved = currentDomainState.map[domain];
+                        const failure = currentDomainState.failed[domain];
+                        if (resolved && resolved.length > 0) {
+                          return (
+                            <span key={domain} className="mr-3">
+                              域名 {domain} → {resolved.join(", ")}
+                            </span>
+                          );
+                        }
+                        if (failure) {
+                          return (
+                            <span key={domain} className="mr-3 text-amber-600 dark:text-amber-400">
+                              域名 {domain} 解析失败：{failure}
+                            </span>
+                          );
+                        }
+                        return null;
+                      })}
+                  </>
+                ) : undefined
+              }
+              hint="多个条件满足任一即匹配；IP / PID 直接匹配连接，域名条件会先解析为 IP 再匹配。"
+            />
+          </div>
+        )}
+
         <div className="space-y-2 h-[400px] overflow-y-auto">
-          {connections.length === 0 ? (
-            <div className="text-center text-gray-500 dark:text-gray-400 py-10">暂无活跃连接或权限不足</div>
+          {visibleConnections.length === 0 ? (
+            <div className="text-center text-gray-500 dark:text-gray-400 py-10">
+              {hasFilters
+                ? currentDomainState.resolving
+                  ? "正在解析域名…"
+                  : "没有符合筛选条件的连接"
+                : "暂无活跃连接或权限不足"}
+            </div>
           ) : (
-            connections.map((conn, index) => (
+            visibleConnections.map((conn, index) => (
               <div key={`${conn.pid}-${conn.remote_address}-${index}`} className="flex items-start gap-3 p-3 bg-gray-50 dark:bg-gray-700/50 rounded-lg">
                 <div className="flex-1">
                   <div className="font-medium text-gray-800 dark:text-gray-100 text-sm">
