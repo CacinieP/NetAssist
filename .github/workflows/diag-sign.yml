@@ -1,0 +1,63 @@
+name: Diag sign
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: macos-15-intel
+    steps:
+      - name: Show keychains before
+        run: |
+          security list-keychains -d user
+          security default-keychain -d user
+
+      - name: Import Apple Certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -e
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
+          security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          rm certificate.p12
+          echo '--- list after import ---'
+          security list-keychains -d user
+          security default-keychain -d user
+          security find-identity -v -p codesigning
+
+      - name: Probe codesign
+        run: |
+          python3 - <<'PY'
+          import subprocess, time, shutil, re
+          out = subprocess.run(['security','find-identity','-v','-p','codesigning'], capture_output=True, text=True).stdout
+          print(out)
+          m = re.search(r'\b([0-9A-F]{40})\b\s+"Developer ID Application', out) or re.search(r'\b([0-9A-F]{40})\b', out)
+          if not m:
+              print('NO IDENTITY'); raise SystemExit(1)
+          h = m.group(1)
+          def run(label, args, timeout=45, pre=None):
+              if pre:
+                  subprocess.run(pre, check=False)
+              t=time.time()
+              try:
+                  p=subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+                  print(label, 'rc=', p.returncode, 'elapsed=%.1f'%(time.time()-t))
+                  print((p.stdout or '')[-400:]); print((p.stderr or '')[-600:])
+              except subprocess.TimeoutExpired:
+                  print(label, 'TIMEOUT after', timeout)
+          shutil.copy('/bin/cp', '/tmp/testbin')
+          run('A baseline timestamp', ['codesign','--force','--sign',h,'--options','runtime','--timestamp','/tmp/testbin'])
+          shutil.copy('/bin/cp', '/tmp/testbin2')
+          run('B fixed search list + timestamp', ['codesign','--force','--sign',h,'--options','runtime','--timestamp','/tmp/testbin2'], pre=['security','list-keychains','-d','user','-s','build.keychain'])
+          shutil.copy('/bin/cp', '/tmp/testbin3')
+          run('C no timestamp', ['codesign','--force','--sign',h,'--options','runtime','--timestamp=none','/tmp/testbin3'])
+          PY
