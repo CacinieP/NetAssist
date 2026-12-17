@@ -10,7 +10,7 @@ jobs:
   diag:
     runs-on: macos-15-intel
     steps:
-      - name: Import Apple Certificate
+      - name: Probe keychain timeout and locked behavior
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -18,41 +18,33 @@ jobs:
         run: |
           set -e
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          echo '--- default keychain info ---'
+          security show-keychain-info build.keychain
+          security set-keychain-settings -t 21600 -u build.keychain
+          echo '--- after set 21600 ---'
+          security show-keychain-info build.keychain
           security default-keychain -s build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
           security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
           rm certificate.p12
-          echo '--- find-identity -v -p codesigning ---'
-          security find-identity -v -p codesigning
-          echo '--- find-identity -v (all) ---'
-          security find-identity -v
-          echo '--- all Developer ID certs ---'
-          security find-certificate -a -c "Developer ID Application" -Z build.keychain | grep -E "SHA-1|labl|alis|subj" | head -30
-
-      - name: Probe codesign by name
-        run: |
           python3 - <<'PY'
           import subprocess, time, shutil, re
           out = subprocess.run(['security','find-identity','-v','-p','codesigning'], capture_output=True, text=True).stdout
           m = re.search(r'([0-9A-F]{40})\s+"(Developer ID Application[^"]+)"', out)
-          if not m:
-              print('NO IDENTITY'); raise SystemExit(1)
-          h, name = m.group(1), m.group(2)
-          print('hash=', h)
-          def run(label, args, timeout=30):
+          name = m.group(2)
+          def run(label, args, timeout=15):
               t=time.time()
               try:
                   p=subprocess.run(args, capture_output=True, text=True, timeout=timeout)
                   print(label, 'rc=', p.returncode, 'elapsed=%.1f'%(time.time()-t))
-                  print((p.stdout or '')[-400:]); print((p.stderr or '')[-600:])
+                  print((p.stderr or '')[-400:])
               except subprocess.TimeoutExpired:
                   print(label, 'TIMEOUT after', timeout)
-          shutil.copy('/bin/cp', '/tmp/tb_name')
-          run('D by NAME', ['codesign','--force','-s',name,'--options','runtime','/tmp/tb_name'])
-          shutil.copy('/bin/cp', '/tmp/tb_hash')
-          run('E by HASH', ['codesign','--force','-s',h,'--options','runtime','/tmp/tb_hash'])
-          shutil.copy('/bin/cp', '/tmp/tb_name_ts')
-          run('F by NAME + timestamp', ['codesign','--force','-s',name,'--options','runtime','--timestamp','/tmp/tb_name_ts'])
+          shutil.copy('/bin/cp', '/tmp/tb_unlocked')
+          run('unlocked', ['codesign','--force','-s',name,'--options','runtime','/tmp/tb_unlocked'])
+          subprocess.run(['security','lock-keychain','build.keychain'], check=False)
+          shutil.copy('/bin/cp', '/tmp/tb_locked')
+          run('locked', ['codesign','--force','-s',name,'--options','runtime','/tmp/tb_locked'])
           PY
