@@ -305,22 +305,25 @@ fn unescape_lsof_command(s: &str) -> String {
     out
 }
 
-/// Get active connections on macOS.
-///
-/// netstat is the source of truth for the connection list; lsof (which
-/// carries PID + process name) is parsed into a pid-map keyed by the same
-/// canonical endpoint strings that netstat rows produce.
-pub fn get_active_connections() -> anyhow::Result<Vec<ConnectionRawInfo>> {
-    // Use: lsof -i -n -P to get process info per connection
-    let lsof_output =
-        super::common::exec_command("lsof", &["-i", "-n", "-P"]).unwrap_or_else(|_| String::new());
+/// Parse lsof socket lines into the pid-map used to join netstat rows and a
+/// standalone connection list used when netstat cannot enumerate Internet
+/// sockets (macOS 27 suppresses TCP/UDP rows in `netstat -an` for processes
+/// spawned from non-platform binaries, including the Tauri app).
+fn parse_lsof_connections(
+    lsof_output: &str,
+) -> (
+    std::collections::HashMap<String, (u32, String)>,
+    Vec<ConnectionRawInfo>,
+) {
     let mut process_map: std::collections::HashMap<String, (u32, String)> =
         std::collections::HashMap::new();
+    let mut connections = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // Real lsof socket line (10 cols for TCP, 9 for UDP):
     //   ControlCe  609 user  9u IPv4 0x…  0t0 TCP *:7000 (LISTEN)
     // Column map: 0=COMMAND 1=PID 2=USER 3=FD 4=TYPE(IPv4/IPv6)
-    //             5=DEVICE 6=SIZE/OFF 7=NODE(TCP/UDP) 8+=NAME(endpoint [state])
+    //             5=DEVICE 6=SIZE/OFF 7=NODE(TCP/UDP) 8=NAME(endpoint) 9+=(state)
     for line in lsof_output.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 9 {
@@ -348,12 +351,66 @@ pub fn get_active_connections() -> anyhow::Result<Vec<ConnectionRawInfo>> {
         };
         let local = parse_lsof_endpoint(local_spec);
         let remote = parse_lsof_endpoint(remote_spec);
-        let key = format!("{}->{}", local.key(fam), remote.key(fam));
-        process_map.insert(key, (pid, unescape_lsof_command(parts[0])));
+        let conn_key = format!("{}->{}", local.key(fam), remote.key(fam));
+        let process_name = unescape_lsof_command(parts[0]);
+        process_map.insert(conn_key.clone(), (pid, process_name.clone()));
+
+        // Skip fully-wildcard rows (e.g. unbound `UDP *:*`) — nothing to show.
+        if local.ip.is_none() && local.port.is_none() {
+            continue;
+        }
+        // Multiple FDs (inherited sockets) can share one 4-tuple; keep one row.
+        if !seen.insert(format!("{}|{:?}|{}", proto, fam, conn_key)) {
+            continue;
+        }
+        let state = parts
+            .get(9..)
+            .and_then(|rest| rest.iter().find(|t| t.starts_with('(') && t.ends_with(')')))
+            .map(|t| t.trim_matches(|c| c == '(' || c == ')').to_string())
+            .unwrap_or_default();
+
+        connections.push(ConnectionRawInfo {
+            protocol: proto.to_string(),
+            local_addr: local.ip_or(fam),
+            local_port: local.port.unwrap_or(0),
+            remote_addr: remote.ip_or(fam),
+            remote_port: remote.port.unwrap_or(0),
+            state,
+            pid: Some(pid),
+            process_name: if process_name.is_empty() {
+                None
+            } else {
+                Some(process_name)
+            },
+        });
     }
 
+    (process_map, connections)
+}
+
+/// Get active connections on macOS.
+///
+/// netstat is the source of truth for the connection list; lsof (which
+/// carries PID + process name) is parsed into a pid-map keyed by the same
+/// canonical endpoint strings that netstat rows produce. When netstat emits
+/// no Internet sockets at all (macOS 27 restricts it for processes started
+/// outside platform binaries), the lsof-derived list is returned instead so
+/// PID/process info is still available.
+pub fn get_active_connections() -> anyhow::Result<Vec<ConnectionRawInfo>> {
+    // Use: lsof -i -n -P to get process info per connection
+    let lsof_output = super::common::exec_command("lsof", &["-i", "-n", "-P"]).unwrap_or_default();
+    let (process_map, lsof_connections) = parse_lsof_connections(&lsof_output);
+
     // Use: netstat -an for the connection list.
-    let output = super::common::exec_command("netstat", &["-an"])?;
+    let output = match super::common::exec_command("netstat", &["-an"]) {
+        Ok(output) => output,
+        Err(err) => {
+            if lsof_connections.is_empty() {
+                return Err(err);
+            }
+            String::new()
+        }
+    };
     let mut connections = Vec::new();
 
     for line in output.lines() {
@@ -403,6 +460,15 @@ pub fn get_active_connections() -> anyhow::Result<Vec<ConnectionRawInfo>> {
                 None
             },
         });
+    }
+
+    let netstat_tcp = connections.iter().filter(|c| c.protocol == "TCP").count();
+    let lsof_tcp = lsof_connections
+        .iter()
+        .filter(|c| c.protocol == "TCP")
+        .count();
+    if lsof_tcp > 0 && (connections.is_empty() || netstat_tcp == 0) {
+        return Ok(lsof_connections);
     }
 
     Ok(connections)
@@ -1335,6 +1401,40 @@ mod tests {
         let v4_ep = parse_lsof_endpoint("*:7000");
         let v6_ep = parse_lsof_endpoint("*:7000");
         assert_ne!(v4_ep.key(IpFamily::V4), v6_ep.key(IpFamily::V6));
+    }
+
+    #[test]
+    fn lsof_fallback_parses_protocols_states_and_pids() {
+        let sample = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+ControlCe 660 cacinie 10u IPv4 0x1 0t0 TCP *:7000 (LISTEN)\n\
+ssh 1318 cacinie 3u IPv4 0x2 0t0 TCP 192.168.0.102:49448->118.89.194.243:22 (ESTABLISHED)\n\
+node 2290 cacinie 15u IPv6 0x3 0t0 TCP [2409:8d21::1]:62924->[2409:8c04::2]:443 (ESTABLISHED)\n\
+mDNSRespo 500 cacinie 20u IPv4 0x4 0t0 UDP *:5353\n\
+identitys 716 cacinie 7u IPv4 0x5 0t0 UDP *:*\n\
+Codex\\x20Helper 9 cacinie 7u IPv4 0x6 0t0 TCP 127.0.0.1:8080 (LISTEN)\n";
+        let (map, conns) = parse_lsof_connections(sample);
+        // Fully-wildcard UDP *:* is dropped.
+        assert_eq!(conns.len(), 5);
+        // pid-map key layout matches netstat join keys (family-aware wildcards).
+        assert_eq!(map.get("0.0.0.0:7000->0.0.0.0:0").unwrap().0, 660);
+        let ssh = conns.iter().find(|c| c.pid == Some(1318)).unwrap();
+        assert_eq!(ssh.protocol, "TCP");
+        assert_eq!(ssh.local_addr, v4(192, 168, 0, 102));
+        assert_eq!(ssh.local_port, 49448);
+        assert_eq!(ssh.remote_addr, v4(118, 89, 194, 243));
+        assert_eq!(ssh.remote_port, 22);
+        assert_eq!(ssh.state, "ESTABLISHED");
+        assert_eq!(ssh.process_name.as_deref(), Some("ssh"));
+        let node = conns.iter().find(|c| c.pid == Some(2290)).unwrap();
+        assert_eq!(node.local_port, 62924);
+        assert_eq!(node.remote_port, 443);
+        assert_eq!(node.state, "ESTABLISHED");
+        let mdns = conns.iter().find(|c| c.pid == Some(500)).unwrap();
+        assert_eq!(mdns.protocol, "UDP");
+        assert_eq!(mdns.local_port, 5353);
+        assert_eq!(mdns.state, "");
+        let helper = conns.iter().find(|c| c.pid == Some(9)).unwrap();
+        assert_eq!(helper.process_name.as_deref(), Some("Codex Helper"));
     }
 }
 
