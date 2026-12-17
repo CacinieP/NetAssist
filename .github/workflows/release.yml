@@ -99,6 +99,9 @@ jobs:
             exit 0
           fi
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          # Default new keychains lock after 300s; long native builds outlast that
+          # and a locked keychain makes codesign hang waiting for an unlock dialog.
+          security set-keychain-settings -t 21600 -u build.keychain
           security default-keychain -s build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           echo "$APPLE_CERTIFICATE" | base64 --decode > certificate.p12
