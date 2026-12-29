@@ -178,6 +178,46 @@
     "status_pass": "Pass",
     "status_fail": "Fail",
     "status_warning": "Warning",
+    "diagnostic_messages": {
+      "check_timeout": "Check timed out after {{seconds}} seconds; result unknown",
+      "gateway_missing": "No default gateway detected (you may not be connected to a network)",
+      "gateway_unreachable": "Cannot reach gateway {{gateway}} (neither ICMP nor TCP responded)",
+      "network_ok": "Network connection is normal",
+      "network_ok_http": "Network connection is normal (ICMP is filtered; confirmed via HTTP {{target}})",
+      "internet_unreachable": "The gateway is reachable, but the internet is not directly reachable (neither ICMP nor HTTP responded; ignore this if you use a proxy)",
+      "ip_configuration_ok": "IP address configuration is normal",
+      "ip_configuration_missing": "No valid local IP address detected",
+      "ip_info_error": "IP information check failed",
+      "ip_info_timeout": "IP information check timed out",
+      "dns_ok_system": "DNS resolution is normal (system DNS {{server}}, {{latency_ms}}ms)",
+      "dns_ok_fallback": "DNS resolution is normal (system DNS unavailable; tested {{server}} instead, {{latency_ms}}ms)",
+      "dns_system_failed": "System DNS {{server}} failed to resolve; public DNS {{control_server}} is available",
+      "dns_fallback_failed": "DNS resolution failed (system DNS unavailable; tested {{server}} instead)",
+      "dns_system_only_failed": "DNS resolution failed (system DNS {{server}})",
+      "dns_system_and_public_failed": "DNS resolution failed (neither system DNS {{server}} nor public DNS {{control_server}} responded)",
+      "network_quality": "Network quality: {{latency_ms}}ms, {{packet_loss_percent}}% packet loss",
+      "network_quality_http": "ICMP did not respond (it may be filtered), so packet loss cannot be measured; HTTP {{target}} responded in {{latency_ms}}ms",
+      "network_quality_unavailable": "Neither ICMP nor HTTP responded; network quality cannot be assessed"
+    },
+    "hint_messages": {
+      "public_dns_unreachable": "Public DNS did not respond either. The problem may not be DNS itself; check the network connection first.",
+      "check_physical_connection": "Check that the network cable is connected, or that Wi-Fi is connected to the correct network",
+      "check_router_power": "Check that the router or modem is powered on and its indicators are normal; restart it if necessary",
+      "check_adapter_enabled": "Check that the network adapter is enabled in system network settings",
+      "lan_without_internet": "The LAN works but the internet is not directly reachable. This may be an ISP or upstream issue; try restarting the router. Ignore this if you use a proxy.",
+      "high_latency_or_loss": "Latency or packet loss is high. Try moving closer to the router, using a wired connection, or retrying later."
+    },
+    "repair_errors": {
+      "unsupported": "This repair is not supported on the current platform (currently implemented on macOS only)",
+      "timeout": "The repair timed out after {{minutes}} minutes. If the system authorization dialog is still open, confirming it later may still run the operation.",
+      "task_failed": "Repair task error: {{detail}}",
+      "unknown_fix_type": "Unknown repair type: {{fix_type}}",
+      "authorization_cancelled": "Authorization was cancelled or denied; no changes were made",
+      "fix_failed": "{{detail}}"
+    },
+    "capability_reasons": {
+      "unsupported": "This repair is not supported on the current platform (currently implemented on macOS only)"
+    },
     "fix": {
       "flush_dns_cache": {
         "title": "Flush DNS Cache",
