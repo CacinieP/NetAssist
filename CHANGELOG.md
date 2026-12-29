@@ -2,6 +2,17 @@
 
 本文件记录 NetAssist 的所有重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.3.13] — 2026-12-29
+
+### 🔒 安全
+
+- 更新 `rustls`、`rustls-webpki`、`cookie`、`serde_json`、`url`、`zbus` 及必要的传递依赖，修复 2026-12-28 RustSec 审计报告的 11 个漏洞（#81、#84）。
+- 通过兼容的 npm 传递依赖更新修复 `postcss-selector-parser`、`semver`、`source-map-js` 公告；仍需主版本升级的 6 个前端依赖问题单独跟踪于 #85，未使用强制升级或隐藏审计结果。
+
+### 🐛 修复
+
+- 急救箱诊断、修复建议、提示和修复错误新增稳定的结构化 `code` / `params`，前端可按语言翻译；保留旧版中文消息、字符串提示和未知代码回退，兼容既有报告与调用方（#77、#83）。
+
 ## [0.3.12] — 2026-12-17
 
 ### 🐛 修复
@@ -149,6 +160,7 @@
 
 - 修复流量监控页「只有实时流量有数字」：累计流量改用 OS 接口字节计数器 + 磁盘锚点（`traffic/anchors.json`），打开页面立即显示今日/本周/本月真实流量，并自动处理周期翻篇与接口重置（Wi-Fi 切换/重启）；流量告警与历史趋势图随之恢复。
 
+[0.3.13]: https://github.com/CacinieP/NetAssist/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/CacinieP/NetAssist/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/CacinieP/NetAssist/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/CacinieP/NetAssist/compare/v0.3.9...v0.3.10
