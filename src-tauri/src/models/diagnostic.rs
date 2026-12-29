@@ -14,9 +14,44 @@ pub enum DiagnosticStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticItem {
     pub status: DiagnosticStatus,
+    /// Chinese fallback retained for older frontends and exported reports.
     pub message: String,
+    /// Stable, language-independent identifier for `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Interpolation values for the localized message. Values are data, not
+    /// translated sentences (for example a gateway address or latency).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
     pub details: Value,
     pub duration_ms: u64,
+}
+
+impl DiagnosticItem {
+    /// Construct an item without a localization code. This is useful when
+    /// reading legacy data and in tests; production checks use `with_code`.
+    pub fn new(
+        status: DiagnosticStatus,
+        message: impl Into<String>,
+        details: Value,
+        duration_ms: u64,
+    ) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            code: None,
+            params: None,
+            details,
+            duration_ms,
+        }
+    }
+
+    /// Attach a stable localization code and its interpolation parameters.
+    pub fn with_code(mut self, code: impl Into<String>, params: Value) -> Self {
+        self.code = Some(code.into());
+        self.params = Some(params);
+        self
+    }
 }
 
 /// Repair action type
@@ -58,8 +93,15 @@ pub enum RepairRisk {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepairAction {
     pub action_type: RepairType,
+    /// Chinese fallbacks retained for compatibility with older frontends.
     pub name: String,
     pub description: String,
+    /// Stable localization code for the name and description. It mirrors
+    /// `action_type` today, but keeps the localization contract explicit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
     pub priority: u8, // 1-10, lower is higher priority
     pub estimated_time_seconds: u64,
     pub risk: RepairRisk,
@@ -71,6 +113,55 @@ pub struct RepairCapability {
     pub fix_type: String,
     pub supported: bool,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+/// A non-automated diagnostic hint with a stable localization code.
+/// `DiagnosticResult.hints` remains as the legacy string-only representation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticHint {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    pub message: String,
+}
+
+impl DiagnosticHint {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            params: None,
+            message: message.into(),
+        }
+    }
+}
+
+/// Structured rejection returned by `apply_quick_fix`.
+///
+/// Tauri serializes this object as the command rejection payload. `detail`
+/// deliberately contains the original OS/command output and is not translated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairError {
+    pub code: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+impl RepairError {
+    pub fn new(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            detail: detail.into(),
+            params: None,
+        }
+    }
+
+    pub fn with_params(mut self, params: Value) -> Self {
+        self.params = Some(params);
+        self
+    }
 }
 
 /// Complete diagnostic result
@@ -87,7 +178,10 @@ pub struct DiagnosticResult {
     /// of problems found.
     pub problem_checks: Vec<String>,
     pub recommendations: Vec<RepairAction>,
-    /// Guidance that is not an automated action (e.g. check the cable).
+    /// Legacy string-only guidance, retained for older frontends and reports.
     pub hints: Vec<String>,
+    /// Structured guidance used by the localized frontend.
+    #[serde(default)]
+    pub hint_items: Vec<DiagnosticHint>,
     pub timestamp: i64,
 }

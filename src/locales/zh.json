@@ -178,6 +178,46 @@
     "status_pass": "正常",
     "status_fail": "异常",
     "status_warning": "警告",
+    "diagnostic_messages": {
+      "check_timeout": "检查超时（{{seconds}} 秒），结果未知",
+      "gateway_missing": "未检测到默认网关（可能尚未连接到任何网络）",
+      "gateway_unreachable": "无法连接到网关 {{gateway}}（ICMP 与 TCP 均无响应）",
+      "network_ok": "网络连接正常",
+      "network_ok_http": "网络连接正常（ICMP 被过滤，已通过 HTTP {{target}} 确认）",
+      "internet_unreachable": "网关可达，但无法直连公网（ICMP 与 HTTP 探测均无响应；如通过代理上网可忽略）",
+      "ip_configuration_ok": "IP地址配置正常",
+      "ip_configuration_missing": "未检测到有效的本地IP地址",
+      "ip_info_error": "IP信息检测异常",
+      "ip_info_timeout": "IP信息检测超时",
+      "dns_ok_system": "DNS解析正常（系统 DNS {{server}}，{{latency_ms}}ms）",
+      "dns_ok_fallback": "DNS解析正常（未读取到系统 DNS，改测 {{server}}，{{latency_ms}}ms）",
+      "dns_system_failed": "系统 DNS {{server}} 解析失败，公共 DNS {{control_server}} 可用",
+      "dns_fallback_failed": "DNS解析失败（未读取到系统 DNS，改测 {{server}}）",
+      "dns_system_only_failed": "DNS解析失败（系统 DNS {{server}}）",
+      "dns_system_and_public_failed": "DNS解析失败（系统 DNS {{server}} 与公共 DNS {{control_server}} 均无响应）",
+      "network_quality": "网络质量: {{latency_ms}}ms, 丢包{{packet_loss_percent}}%",
+      "network_quality_http": "ICMP 无响应（可能被过滤），无法测量丢包；HTTP {{target}} 响应 {{latency_ms}}ms",
+      "network_quality_unavailable": "ICMP 与 HTTP 探测均无响应，无法评估网络质量"
+    },
+    "hint_messages": {
+      "public_dns_unreachable": "公共 DNS 也无响应，问题可能不在 DNS 本身，请先排查网络连接",
+      "check_physical_connection": "检查网线是否插好，或 Wi-Fi 是否已连接到正确的网络",
+      "check_router_power": "确认路由器/光猫已通电且指示灯正常，必要时重启路由器",
+      "check_adapter_enabled": "在系统网络设置中确认网络适配器已启用",
+      "lan_without_internet": "局域网正常但无法直连公网：可能是运营商或上游线路问题，可尝试重启路由器；通过代理上网时可忽略",
+      "high_latency_or_loss": "延迟或丢包偏高：可尝试靠近路由器、改用有线连接或稍后重试"
+    },
+    "repair_errors": {
+      "unsupported": "当前平台暂不支持（目前仅 macOS 已实现）",
+      "timeout": "修复操作超时（{{minutes}} 分钟）未完成；如果系统授权框仍未关闭，之后确认授权该操作仍可能执行",
+      "task_failed": "修复任务异常：{{detail}}",
+      "unknown_fix_type": "未知的修复类型：{{fix_type}}",
+      "authorization_cancelled": "授权被取消或被拒绝，未做任何修改",
+      "fix_failed": "{{detail}}"
+    },
+    "capability_reasons": {
+      "unsupported": "当前平台暂不支持（目前仅 macOS 已实现）"
+    },
     "fix": {
       "flush_dns_cache": {
         "title": "清空 DNS 缓存",

@@ -1,6 +1,6 @@
 use crate::models::{
-    DiagnosticItem, DiagnosticResult, DiagnosticStatus, RepairAction, RepairCapability, RepairRisk,
-    RepairType,
+    DiagnosticHint, DiagnosticItem, DiagnosticResult, DiagnosticStatus, RepairAction,
+    RepairCapability, RepairError, RepairRisk, RepairType,
 };
 use std::net::{IpAddr, SocketAddr};
 use tauri::Emitter;
@@ -54,39 +54,67 @@ fn with_targets(
 /// authorization dialog it spawned) cannot be cancelled and may still
 /// complete later.
 #[tauri::command]
-pub async fn apply_quick_fix(fix_type: String) -> Result<bool, String> {
+pub async fn apply_quick_fix(fix_type: String) -> Result<bool, RepairError> {
     let fix_type_for_task = fix_type.clone();
     let task = tokio::task::spawn_blocking(move || apply_quick_fix_blocking(&fix_type_for_task));
     match timeout(FIX_TIMEOUT, task).await {
-        Ok(joined) => joined.map_err(|e| format!("Fix task error: {}", e))?,
+        Ok(joined) => {
+            joined.map_err(|e| RepairError::new("task_failed", format!("Fix task error: {}", e)))?
+        }
         Err(_) => {
             tracing::warn!("Fix {} timed out after {:?}", fix_type, FIX_TIMEOUT);
-            Err(format!(
-                "修复操作超时（{} 分钟）未完成；如果系统授权框仍未关闭，之后确认授权该操作仍可能执行",
-                FIX_TIMEOUT.as_secs() / 60
-            ))
+            let minutes = FIX_TIMEOUT.as_secs() / 60;
+            Err(RepairError::new(
+                "timeout",
+                format!(
+                    "修复操作超时（{} 分钟）未完成；如果系统授权框仍未关闭，之后确认授权该操作仍可能执行",
+                    minutes
+                ),
+            )
+            .with_params(serde_json::json!({ "minutes": minutes })))
         }
     }
 }
 
-fn apply_quick_fix_blocking(fix_type: &str) -> Result<bool, String> {
+/// Convert a platform error into a stable command error while retaining the
+/// original command/OS output in `detail` for troubleshooting.
+fn repair_error(fix_type: &str, error: impl std::fmt::Display) -> RepairError {
+    let detail = error.to_string();
+    let lower = detail.to_lowercase();
+    let cancelled = detail.contains("取消")
+        || detail.contains("-128")
+        || lower.contains("cancel")
+        || lower.contains("not authorized");
+    RepairError::new(
+        if cancelled {
+            "authorization_cancelled"
+        } else {
+            "fix_failed"
+        },
+        detail,
+    )
+    .with_params(serde_json::json!({ "fix_type": fix_type }))
+}
+
+fn apply_quick_fix_blocking(fix_type: &str) -> Result<bool, RepairError> {
     if let Some(reason) = unsupported_reason(fix_type) {
-        return Err(reason.to_string());
+        return Err(RepairError::new("unsupported", reason)
+            .with_params(serde_json::json!({ "fix_type": fix_type })));
     }
     match fix_type {
         "flush_dns_cache" => {
             tracing::info!("Executing fix: flush_dns_cache");
-            crate::platform::flush_dns_cache().map_err(|e| e.to_string())?;
+            crate::platform::flush_dns_cache().map_err(|e| repair_error(fix_type, e))?;
             Ok(true)
         }
         "release_renew_ip" => {
             tracing::info!("Executing fix: release_renew_ip");
-            crate::platform::release_renew_ip().map_err(|e| e.to_string())?;
+            crate::platform::release_renew_ip().map_err(|e| repair_error(fix_type, e))?;
             Ok(true)
         }
         "reset_network_stack" => {
             tracing::info!("Executing fix: reset_network_stack");
-            crate::platform::reset_network_stack().map_err(|e| e.to_string())?;
+            crate::platform::reset_network_stack().map_err(|e| repair_error(fix_type, e))?;
             Ok(true)
         }
         "switch_dns" => {
@@ -112,35 +140,36 @@ fn apply_quick_fix_blocking(fix_type: &str) -> Result<bool, String> {
                 secondary
             );
             crate::platform::set_dns_servers(&primary, secondary.as_deref())
-                .map_err(|e| format!("切换 DNS 失败: {}", e))?;
+                .map_err(|e| repair_error(fix_type, e))?;
             Ok(true)
         }
         "restore_auto_dns" => {
             tracing::info!("Executing fix: restore_auto_dns");
-            crate::platform::restore_auto_dns().map_err(|e| format!("恢复自动 DNS 失败: {}", e))?;
+            crate::platform::restore_auto_dns().map_err(|e| repair_error(fix_type, e))?;
             Ok(true)
         }
         "toggle_ipv6" => {
             tracing::info!("Executing fix: toggle_ipv6");
-            let desc =
-                crate::platform::toggle_ipv6().map_err(|e| format!("切换 IPv6 失败: {}", e))?;
+            let desc = crate::platform::toggle_ipv6().map_err(|e| repair_error(fix_type, e))?;
             tracing::info!("toggle_ipv6 result: {}", desc);
             Ok(true)
         }
         "reset_adapter" => {
             tracing::info!("Executing fix: reset_adapter");
-            crate::platform::reset_adapter().map_err(|e| format!("重置网络适配器失败: {}", e))?;
+            crate::platform::reset_adapter().map_err(|e| repair_error(fix_type, e))?;
             Ok(true)
         }
         "restart_network_service" => {
             tracing::info!("Executing fix: restart_network_service");
-            crate::platform::reset_network_stack()
-                .map_err(|e| format!("重启网络服务失败: {}", e))?;
+            crate::platform::reset_network_stack().map_err(|e| repair_error(fix_type, e))?;
             Ok(true)
         }
         _ => {
             tracing::warn!("Unknown fix type: {}", fix_type);
-            Err(format!("未知的修复类型: {}", fix_type))
+            Err(
+                RepairError::new("unknown_fix_type", format!("未知的修复类型: {}", fix_type))
+                    .with_params(serde_json::json!({ "fix_type": fix_type })),
+            )
         }
     }
 }
@@ -180,6 +209,7 @@ pub fn get_repair_capabilities() -> Vec<RepairCapability> {
                 fix_type: fix_type.to_string(),
                 supported: reason.is_none(),
                 reason: reason.map(str::to_string),
+                reason_code: reason.map(|_| "unsupported".to_string()),
             }
         })
         .collect()
@@ -198,6 +228,10 @@ struct DiagnosticsProgress {
     check: &'static str,
     status: DiagnosticStatus,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<serde_json::Value>,
 }
 
 async fn run_check(
@@ -207,19 +241,25 @@ async fn run_check(
     check: impl std::future::Future<Output = DiagnosticItem>,
 ) -> DiagnosticItem {
     let start = std::time::Instant::now();
-    let item = timeout(CHECK_TIMEOUT, check)
-        .await
-        .unwrap_or_else(|_| DiagnosticItem {
-            status: DiagnosticStatus::Warning,
-            message: format!("检查超时（{} 秒），结果未知", CHECK_TIMEOUT.as_secs()),
-            details: serde_json::json!({ "timeout": true }),
-            duration_ms: start.elapsed().as_millis() as u64,
-        });
+    let item = timeout(CHECK_TIMEOUT, check).await.unwrap_or_else(|_| {
+        DiagnosticItem::new(
+            DiagnosticStatus::Warning,
+            format!("检查超时（{} 秒），结果未知", CHECK_TIMEOUT.as_secs()),
+            serde_json::json!({ "timeout": true }),
+            start.elapsed().as_millis() as u64,
+        )
+        .with_code(
+            "check_timeout",
+            serde_json::json!({ "seconds": CHECK_TIMEOUT.as_secs() }),
+        )
+    });
     let progress = DiagnosticsProgress {
         run_id,
         check: key,
         status: item.status.clone(),
         message: item.message.clone(),
+        code: item.code.clone(),
+        params: item.params.clone(),
     };
     if let Err(e) = app.emit(DIAGNOSTICS_PROGRESS_EVENT, progress) {
         tracing::debug!("Failed to emit diagnostics progress: {}", e);
@@ -278,12 +318,13 @@ pub async fn run_diagnostics(
         .map(|(key, _)| key.to_string())
         .collect();
 
-    let (recommendations, hints) = generate_recommendations(
+    let (recommendations, hint_items) = generate_recommendations(
         &network_connectivity,
         &ip_configuration,
         &dns_resolution,
         &network_quality,
     );
+    let hints = hint_items.iter().map(|hint| hint.message.clone()).collect();
 
     tracing::info!(
         "Diagnostics completed: overall_status={:?}, {} problems, {} recommendations",
@@ -301,6 +342,7 @@ pub async fn run_diagnostics(
         problem_checks,
         recommendations,
         hints,
+        hint_items,
         timestamp: chrono::Utc::now().timestamp_millis(),
     })
 }
@@ -425,12 +467,13 @@ async fn check_network_connectivity() -> DiagnosticItem {
 
     let Some(gw) = gateway else {
         return with_targets(
-            DiagnosticItem {
-                status: DiagnosticStatus::Fail,
-                message: "未检测到默认网关（可能尚未连接到任何网络）".to_string(),
-                details: serde_json::json!({ "gateway": null, "gateway_reachable": false }),
-                duration_ms: start.elapsed().as_millis() as u64,
-            },
+            DiagnosticItem::new(
+                DiagnosticStatus::Fail,
+                "未检测到默认网关（可能尚未连接到任何网络）",
+                serde_json::json!({ "gateway": null, "gateway_reachable": false }),
+                start.elapsed().as_millis() as u64,
+            )
+            .with_code("gateway_missing", serde_json::json!({})),
             Vec::new(),
             Vec::new(),
         );
@@ -455,16 +498,20 @@ async fn check_network_connectivity() -> DiagnosticItem {
 
     if gateway_probe.is_none() {
         return with_targets(
-            DiagnosticItem {
-                status: DiagnosticStatus::Fail,
-                message: format!("无法连接到网关 {}（ICMP 与 TCP 均无响应）", gw_label),
-                details: serde_json::json!({
+            DiagnosticItem::new(
+                DiagnosticStatus::Fail,
+                format!("无法连接到网关 {}（ICMP 与 TCP 均无响应）", gw_label),
+                serde_json::json!({
                     "gateway": gw_label,
                     "interface": gw.interface,
                     "gateway_reachable": false,
                 }),
-                duration_ms: start.elapsed().as_millis() as u64,
-            },
+                start.elapsed().as_millis() as u64,
+            )
+            .with_code(
+                "gateway_unreachable",
+                serde_json::json!({ "gateway": gw_label }),
+            ),
             vec![gateway_ip.clone()],
             Vec::new(),
         );
@@ -491,25 +538,30 @@ async fn check_network_connectivity() -> DiagnosticItem {
         "internet_probe": internet.as_ref().map(|(method, _)| *method),
         "internet_target": internet.as_ref().map(|(_, target)| target.clone()),
     });
-    let (status, message) = match &internet {
-        Some(("icmp", _)) => (DiagnosticStatus::Pass, "网络连接正常".to_string()),
+    let (status, code, message, params) = match &internet {
+        Some(("icmp", _)) => (
+            DiagnosticStatus::Pass,
+            "network_ok",
+            "网络连接正常".to_string(),
+            serde_json::json!({}),
+        ),
         Some((_, target)) => (
             DiagnosticStatus::Pass,
+            "network_ok_http",
             format!("网络连接正常（ICMP 被过滤，已通过 HTTP {} 确认）", target),
+            serde_json::json!({ "target": target }),
         ),
         None => (
             DiagnosticStatus::Warning,
+            "internet_unreachable",
             "网关可达，但无法直连公网（ICMP 与 HTTP 探测均无响应；如通过代理上网可忽略）"
                 .to_string(),
+            serde_json::json!({}),
         ),
     };
     with_targets(
-        DiagnosticItem {
-            status,
-            message,
-            details,
-            duration_ms: start.elapsed().as_millis() as u64,
-        },
+        DiagnosticItem::new(status, message, details, start.elapsed().as_millis() as u64)
+            .with_code(code, params),
         vec![gateway_ip, "8.8.8.8".to_string()],
         Vec::new(),
     )
@@ -570,27 +622,29 @@ async fn check_ip_configuration() -> DiagnosticItem {
                     .flatten()
                     .collect();
                 with_targets(
-                    DiagnosticItem {
-                        status: DiagnosticStatus::Pass,
-                        message: "IP地址配置正常".to_string(),
-                        details: serde_json::json!({
+                    DiagnosticItem::new(
+                        DiagnosticStatus::Pass,
+                        "IP地址配置正常",
+                        serde_json::json!({
                             "local_ipv4": info.local_ipv4,
                             "local_ipv6": info.local_ipv6,
                             "dual_stack": info.dual_stack_enabled
                         }),
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    },
+                        start.elapsed().as_millis() as u64,
+                    )
+                    .with_code("ip_configuration_ok", serde_json::json!({})),
                     targets,
                     Vec::new(),
                 )
             } else {
                 with_targets(
-                    DiagnosticItem {
-                        status: DiagnosticStatus::Fail,
-                        message: "未检测到有效的本地IP地址".to_string(),
-                        details: serde_json::json!({}),
-                        duration_ms: start.elapsed().as_millis() as u64,
-                    },
+                    DiagnosticItem::new(
+                        DiagnosticStatus::Fail,
+                        "未检测到有效的本地IP地址",
+                        serde_json::json!({}),
+                        start.elapsed().as_millis() as u64,
+                    )
+                    .with_code("ip_configuration_missing", serde_json::json!({})),
                     Vec::new(),
                     Vec::new(),
                 )
@@ -599,12 +653,13 @@ async fn check_ip_configuration() -> DiagnosticItem {
         Ok(Err(e)) => {
             tracing::warn!("IP info check failed: {}", e);
             with_targets(
-                DiagnosticItem {
-                    status: DiagnosticStatus::Warning,
-                    message: "IP信息检测异常".to_string(),
-                    details: serde_json::json!({ "error": e }),
-                    duration_ms: start.elapsed().as_millis() as u64,
-                },
+                DiagnosticItem::new(
+                    DiagnosticStatus::Warning,
+                    "IP信息检测异常",
+                    serde_json::json!({ "error": e }),
+                    start.elapsed().as_millis() as u64,
+                )
+                .with_code("ip_info_error", serde_json::json!({})),
                 Vec::new(),
                 Vec::new(),
             )
@@ -612,12 +667,13 @@ async fn check_ip_configuration() -> DiagnosticItem {
         Err(_) => {
             tracing::warn!("IP info check timed out after 10 seconds");
             with_targets(
-                DiagnosticItem {
-                    status: DiagnosticStatus::Warning,
-                    message: "IP信息检测超时".to_string(),
-                    details: serde_json::json!({ "timeout": true }),
-                    duration_ms: start.elapsed().as_millis() as u64,
-                },
+                DiagnosticItem::new(
+                    DiagnosticStatus::Warning,
+                    "IP信息检测超时",
+                    serde_json::json!({ "timeout": true }),
+                    start.elapsed().as_millis() as u64,
+                )
+                .with_code("ip_info_timeout", serde_json::json!({})),
                 Vec::new(),
                 Vec::new(),
             )
@@ -652,6 +708,19 @@ async fn probe_dns(server: &str) -> Option<f64> {
             Some(stats.avg_latency_ms)
         }
         _ => None,
+    }
+}
+
+/// Code for the case where neither the selected resolver nor its control
+/// answered. A system resolver equal to CONTROL_DNS is still a system DNS;
+/// it must not be described as a missing-system-DNS fallback.
+fn dns_total_failure_code(has_system_dns: bool, target_is_control: bool) -> &'static str {
+    if !has_system_dns {
+        "dns_fallback_failed"
+    } else if target_is_control {
+        "dns_system_only_failed"
+    } else {
+        "dns_system_and_public_failed"
     }
 }
 
@@ -703,43 +772,56 @@ async fn check_dns_resolution() -> DiagnosticItem {
         "未读取到系统 DNS，改测"
     };
 
-    let (status, message) = match (target_latency, control_latency) {
+    let (status, code, message, params) = match (target_latency, control_latency) {
         (Some(ms), _) => (
             DiagnosticStatus::Pass,
+            if system_dns.is_some() {
+                "dns_ok_system"
+            } else {
+                "dns_ok_fallback"
+            },
             format!(
                 "DNS解析正常（{} {}，{}ms）",
                 source_label,
                 target,
                 ms.round()
             ),
+            serde_json::json!({ "server": target, "latency_ms": ms.round() }),
         ),
         (None, Some(_)) => (
             DiagnosticStatus::Fail,
+            if system_dns.is_some() {
+                "dns_system_failed"
+            } else {
+                "dns_fallback_failed"
+            },
             format!(
                 "{} {} 解析失败，公共 DNS {} 可用",
                 source_label, target, CONTROL_DNS
             ),
+            serde_json::json!({ "server": target, "control_server": CONTROL_DNS }),
         ),
-        (None, None) => (
-            DiagnosticStatus::Fail,
-            if target == CONTROL_DNS {
-                format!("DNS解析失败（{} {}）", source_label, target)
-            } else {
-                format!(
-                    "DNS解析失败（{} {} 与公共 DNS {} 均无响应）",
-                    source_label, target, CONTROL_DNS
-                )
-            },
-        ),
+        (None, None) => {
+            let code = dns_total_failure_code(system_dns.is_some(), target == CONTROL_DNS);
+            (
+                DiagnosticStatus::Fail,
+                code,
+                if target == CONTROL_DNS {
+                    format!("DNS解析失败（{} {}）", source_label, target)
+                } else {
+                    format!(
+                        "DNS解析失败（{} {} 与公共 DNS {} 均无响应）",
+                        source_label, target, CONTROL_DNS
+                    )
+                },
+                serde_json::json!({ "server": target, "control_server": CONTROL_DNS }),
+            )
+        }
     };
 
     with_targets(
-        DiagnosticItem {
-            status,
-            message,
-            details,
-            duration_ms: start.elapsed().as_millis() as u64,
-        },
+        DiagnosticItem::new(status, message, details, start.elapsed().as_millis() as u64)
+            .with_code(code, params),
         dns_targets,
         dns_domains,
     )
@@ -782,26 +864,33 @@ async fn check_network_quality() -> DiagnosticItem {
             };
 
             return with_targets(
-                DiagnosticItem {
-                    status: quality,
-                    message: format!(
+                DiagnosticItem::new(
+                    quality,
+                    format!(
                         "网络质量: {:.1}ms, 丢包{:.1}%",
                         ping_result.avg_latency_ms, ping_result.packet_loss_percent
                     ),
-                    details: serde_json::json!({
+                    serde_json::json!({
                         "method": "icmp",
                         "latency_ms": ping_result.avg_latency_ms,
                         "packet_loss_percent": ping_result.packet_loss_percent
                     }),
-                    duration_ms: start.elapsed().as_millis() as u64,
-                },
+                    start.elapsed().as_millis() as u64,
+                )
+                .with_code(
+                    "network_quality",
+                    serde_json::json!({
+                        "latency_ms": format!("{:.1}", ping_result.avg_latency_ms),
+                        "packet_loss_percent": format!("{:.1}", ping_result.packet_loss_percent)
+                    }),
+                ),
                 quality_ips(),
                 quality_domains.clone(),
             );
         }
     }
 
-    let (message, details) = match first_tcp_reachable(
+    let (code, message, details, params) = match first_tcp_reachable(
         public_http_targets(),
         Duration::from_secs(3),
         Probe::HttpResponse,
@@ -809,6 +898,7 @@ async fn check_network_quality() -> DiagnosticItem {
     .await
     {
         Some((addr, ms)) => (
+            "network_quality_http",
             format!(
                 "ICMP 无响应（可能被过滤），无法测量丢包；HTTP {} 响应 {:.0}ms",
                 addr, ms
@@ -819,19 +909,23 @@ async fn check_network_quality() -> DiagnosticItem {
                 "http_target": addr.to_string(),
                 "http_latency_ms": ms
             }),
+            serde_json::json!({ "target": addr.to_string(), "latency_ms": ms.round() }),
         ),
         None => (
+            "network_quality_unavailable",
             "ICMP 与 HTTP 探测均无响应，无法评估网络质量".to_string(),
             serde_json::json!({ "icmp_reachable": false, "http_reachable": false }),
+            serde_json::json!({}),
         ),
     };
     with_targets(
-        DiagnosticItem {
-            status: DiagnosticStatus::Warning,
+        DiagnosticItem::new(
+            DiagnosticStatus::Warning,
             message,
             details,
-            duration_ms: start.elapsed().as_millis() as u64,
-        },
+            start.elapsed().as_millis() as u64,
+        )
+        .with_code(code, params),
         quality_ips(),
         quality_domains,
     )
@@ -859,6 +953,7 @@ fn reset_network_stack_description() -> String {
 }
 
 fn repair_action(action_type: RepairType) -> RepairAction {
+    let code = fix_type_name(&action_type);
     let (name, description, priority, estimated_time_seconds, risk) = match action_type {
         RepairType::FlushDNSCache => (
             "清空DNS缓存",
@@ -921,6 +1016,8 @@ fn repair_action(action_type: RepairType) -> RepairAction {
         action_type,
         name: name.to_string(),
         description,
+        code: Some(code),
+        params: None,
         priority,
         estimated_time_seconds,
         risk,
@@ -944,9 +1041,9 @@ fn generate_recommendations(
     ip_configuration: &DiagnosticItem,
     dns_resolution: &DiagnosticItem,
     network_quality: &DiagnosticItem,
-) -> (Vec<RepairAction>, Vec<String>) {
+) -> (Vec<RepairAction>, Vec<DiagnosticHint>) {
     let mut actions: Vec<RepairType> = Vec::new();
-    let mut hints: Vec<String> = Vec::new();
+    let mut hints: Vec<DiagnosticHint> = Vec::new();
     let gateway_unreachable = network_connectivity.status == DiagnosticStatus::Fail;
 
     if dns_resolution.status != DiagnosticStatus::Pass {
@@ -957,7 +1054,10 @@ fn generate_recommendations(
         if control_ok && tested_system_dns {
             actions.push(RepairType::SwitchDNS);
         } else if !control_ok && !gateway_unreachable {
-            hints.push("公共 DNS 也无响应，问题可能不在 DNS 本身，请先排查网络连接".to_string());
+            hints.push(DiagnosticHint::new(
+                "public_dns_unreachable",
+                "公共 DNS 也无响应，问题可能不在 DNS 本身，请先排查网络连接",
+            ));
         }
     }
 
@@ -968,21 +1068,33 @@ fn generate_recommendations(
 
     if gateway_unreachable {
         hints.extend([
-            "检查网线是否插好，或 Wi-Fi 是否已连接到正确的网络".to_string(),
-            "确认路由器/光猫已通电且指示灯正常，必要时重启路由器".to_string(),
-            "在系统网络设置中确认网络适配器已启用".to_string(),
+            DiagnosticHint::new(
+                "check_physical_connection",
+                "检查网线是否插好，或 Wi-Fi 是否已连接到正确的网络",
+            ),
+            DiagnosticHint::new(
+                "check_router_power",
+                "确认路由器/光猫已通电且指示灯正常，必要时重启路由器",
+            ),
+            DiagnosticHint::new(
+                "check_adapter_enabled",
+                "在系统网络设置中确认网络适配器已启用",
+            ),
         ]);
         actions.push(RepairType::ReleaseRenewIP);
         actions.push(RepairType::ResetNetworkStack);
     } else if network_connectivity.status == DiagnosticStatus::Warning {
-        hints.push(
-            "局域网正常但无法直连公网：可能是运营商或上游线路问题，可尝试重启路由器；通过代理上网时可忽略"
-                .to_string(),
-        );
+        hints.push(DiagnosticHint::new(
+            "lan_without_internet",
+            "局域网正常但无法直连公网：可能是运营商或上游线路问题，可尝试重启路由器；通过代理上网时可忽略",
+        ));
     }
 
     if network_quality.status == DiagnosticStatus::Fail {
-        hints.push("延迟或丢包偏高：可尝试靠近路由器、改用有线连接或稍后重试".to_string());
+        hints.push(DiagnosticHint::new(
+            "high_latency_or_loss",
+            "延迟或丢包偏高：可尝试靠近路由器、改用有线连接或稍后重试",
+        ));
     }
 
     let mut seen: Vec<RepairType> = Vec::new();
@@ -1037,18 +1149,23 @@ mod tests {
     }
 
     #[test]
+    fn dns_total_failure_does_not_confuse_system_control_with_fallback() {
+        assert_eq!(dns_total_failure_code(false, true), "dns_fallback_failed");
+        assert_eq!(dns_total_failure_code(true, true), "dns_system_only_failed");
+        assert_eq!(
+            dns_total_failure_code(true, false),
+            "dns_system_and_public_failed"
+        );
+    }
+
+    #[test]
     fn no_usable_server_returns_none() {
         assert_eq!(pick_system_dns(&[]), None);
         assert_eq!(pick_system_dns(&servers(&["fe80::1%en0", "  "])), None);
     }
 
     fn item(status: DiagnosticStatus, details: serde_json::Value) -> DiagnosticItem {
-        DiagnosticItem {
-            status,
-            message: String::new(),
-            details,
-            duration_ms: 0,
-        }
+        DiagnosticItem::new(status, String::new(), details, 0)
     }
 
     fn pass() -> DiagnosticItem {
@@ -1088,7 +1205,8 @@ mod tests {
     fn unreachable_gateway_gives_physical_hints_and_safest_actions_first() {
         let conn = item(DiagnosticStatus::Fail, serde_json::json!({}));
         let (actions, hints) = generate_recommendations(&conn, &pass(), &pass(), &pass());
-        assert!(hints.iter().any(|h| h.contains("网线")));
+        assert!(hints.iter().any(|h| h.message.contains("网线")));
+        assert!(hints.iter().any(|h| h.code == "check_physical_connection"));
         assert_eq!(actions[0].action_type, RepairType::ReleaseRenewIP);
         assert!(actions.windows(2).all(|w| w[0].risk <= w[1].risk));
     }
@@ -1113,6 +1231,58 @@ mod tests {
         assert_eq!(actions.len(), 3);
         assert_eq!(actions[0].action_type, RepairType::FlushDNSCache);
         assert!(!types(&actions).contains(&RepairType::ResetNetworkStack));
+    }
+
+    #[test]
+    fn diagnostic_codes_and_legacy_messages_serialize_together() {
+        let item = DiagnosticItem::new(
+            DiagnosticStatus::Fail,
+            "无法连接到网关 192.0.2.1（ICMP 与 TCP 均无响应）",
+            serde_json::json!({}),
+            12,
+        )
+        .with_code(
+            "gateway_unreachable",
+            serde_json::json!({ "gateway": "192.0.2.1" }),
+        );
+        let value = serde_json::to_value(item).unwrap();
+        assert_eq!(value["code"], "gateway_unreachable");
+        assert_eq!(value["params"]["gateway"], "192.0.2.1");
+        assert!(value["message"].as_str().unwrap().contains("192.0.2.1"));
+
+        let legacy: DiagnosticItem = serde_json::from_value(serde_json::json!({
+            "status": "pass",
+            "message": "旧报告",
+            "details": {},
+            "duration_ms": 0
+        }))
+        .unwrap();
+        assert_eq!(legacy.code, None);
+        assert_eq!(legacy.params, None);
+        assert_eq!(legacy.message, "旧报告");
+    }
+
+    #[test]
+    fn repair_errors_keep_stable_codes_and_raw_detail() {
+        let cancelled = repair_error("reset_adapter", "User canceled (-128)");
+        assert_eq!(cancelled.code, "authorization_cancelled");
+        assert_eq!(cancelled.detail, "User canceled (-128)");
+        assert_eq!(cancelled.params.unwrap()["fix_type"], "reset_adapter");
+
+        let failed = repair_error("switch_dns", "netsh: access denied");
+        assert_eq!(failed.code, "fix_failed");
+        assert_eq!(failed.detail, "netsh: access denied");
+        let value = serde_json::to_value(failed).unwrap();
+        assert_eq!(value["code"], "fix_failed");
+        assert_eq!(value["detail"], "netsh: access denied");
+    }
+
+    #[test]
+    fn repair_actions_expose_their_localization_code() {
+        let action = repair_action(RepairType::FlushDNSCache);
+        assert_eq!(action.code.as_deref(), Some("flush_dns_cache"));
+        assert_eq!(action.name, "清空DNS缓存");
+        assert!(action.description.contains("DNS"));
     }
 
     #[test]

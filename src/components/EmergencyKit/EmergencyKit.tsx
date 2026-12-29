@@ -6,13 +6,18 @@ import { documentDir, join } from "@tauri-apps/api/path";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
 import { Activity, AlertTriangle, CheckCircle, XCircle, X, Wrench, Clock, RefreshCw, Settings, Network, Cable, FileDown, ChevronDown, Square, Undo2, Info } from "lucide-react";
-import { invokeErrorMessage } from "../../utils/errors";
+import { invokeErrorMessage, localizedRepairError } from "../../utils/errors";
 import {
   CHECK_KEYS,
   MANUAL_FIX_TYPES,
+  diagnosticHintMessage,
+  diagnosticMessage,
   historyFixType,
   isStale,
   problemCount,
+  repairActionDescription,
+  repairActionTitle,
+  repairCapabilityReason,
   type CheckKey,
   type DiagnosticResult,
   type DiagnosticStatus,
@@ -280,7 +285,7 @@ export default function EmergencyKit() {
       await invoke("apply_quick_fix", { fixType });
       saveToHistory(fixType, true);
     } catch (err) {
-      const errorMsg = invokeErrorMessage(err, t("emergency.fix_error_fallback"));
+      const errorMsg = localizedRepairError(err, t, t("emergency.fix_error_fallback"));
       console.error("Fix failed:", err);
       setFixError(t("emergency.fix_failed", { name: fixTitle(fixType), error: errorMsg }));
       saveToHistory(fixType, false, errorMsg);
@@ -311,7 +316,7 @@ export default function EmergencyKit() {
     try {
       for (const [idx, action] of actions.entries()) {
         if (autoFixCancelled.current) return;
-        setAutoFixStep(t("emergency.auto_fix_step", { current: idx + 1, total: actions.length, name: fixTitle(action.action_type) }));
+        setAutoFixStep(t("emergency.auto_fix_step", { current: idx + 1, total: actions.length, name: repairActionTitle(action, t) }));
         const ok = await applyFix(action.action_type, { rediagnose: false });
         const remaining = actions.length - idx - 1;
         if (!ok) {
@@ -411,7 +416,9 @@ export default function EmergencyKit() {
   const activeRelated =
     result && relatedPids && relatedPids.resultRef === result ? relatedPids : null;
   const dnsTargets = [primary_dns, secondary_dns].filter(Boolean).join(" / ");
-  const hints = result?.hints ?? [];
+  const hintItems = result?.hint_items ?? [];
+  const legacyHints = result?.hints ?? [];
+  const hasHints = hintItems.length > 0 || legacyHints.length > 0;
 
   return (
     <div className="p-6 space-y-6">
@@ -683,7 +690,7 @@ export default function EmergencyKit() {
                   </div>
                   {open && (
                     <div className="px-3 pb-3">
-                      <p className="text-sm text-gray-600 dark:text-gray-300 ml-7">{item.message}</p>
+                      <p className="text-sm text-gray-600 dark:text-gray-300 ml-7">{diagnosticMessage(item, t)}</p>
                       {extra}
                       <div className="ml-7 mt-2 flex flex-wrap items-center gap-1.5 text-xs">
                         <span className="text-gray-500 dark:text-gray-400">{t("emergency.filter_targets")}：</span>
@@ -720,14 +727,16 @@ export default function EmergencyKit() {
       )}
 
       {/* Hints that are not automated fixes */}
-      {hints.length > 0 && (
+      {hasHints && (
         <div className="bg-blue-50 dark:bg-blue-900/20 rounded-lg border border-blue-200 dark:border-blue-800 p-4">
           <h3 className="text-sm font-medium text-gray-800 dark:text-gray-100 flex items-center gap-2 mb-2">
             <Info className="w-4 h-4 text-blue-600" />
             {t("emergency.hints_title")}
           </h3>
           <ul className="list-disc ml-6 space-y-1 text-sm text-gray-700 dark:text-gray-300">
-            {hints.map((hint, idx) => <li key={idx}>{hint}</li>)}
+            {hintItems.length > 0
+              ? hintItems.map((hint, idx) => <li key={idx}>{diagnosticHintMessage(hint, t)}</li>)
+              : legacyHints.map((hint, idx) => <li key={idx}>{hint}</li>)}
           </ul>
         </div>
       )}
@@ -774,12 +783,12 @@ export default function EmergencyKit() {
                 key={idx}
                 onClick={() => setShowConfirm(action.action_type)}
                 disabled={busy}
-                title={fixMessage(action.action_type) || action.description}
+                title={repairActionDescription(action, t)}
                 className="p-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg hover:border-orange-300 dark:hover:border-orange-700 hover:bg-orange-50 dark:hover:bg-gray-700 transition-all text-left disabled:opacity-50"
               >
                 <div className="flex items-center gap-2">
                   {FIX_ICONS[historyFixType(action.action_type)] || <Wrench className="w-4 h-4" />}
-                  <span className="font-medium text-gray-800 dark:text-gray-100">{fixTitle(action.action_type)}</span>
+                  <span className="font-medium text-gray-800 dark:text-gray-100">{repairActionTitle(action, t)}</span>
                   {getRiskBadge(action.risk)}
                 </div>
               </button>
@@ -835,7 +844,7 @@ export default function EmergencyKit() {
                       setShowConfirm(type);
                     }}
                     disabled={busy || unsupported}
-                    title={unsupported ? capability?.reason ?? t("emergency.unsupported") : undefined}
+                    title={unsupported ? repairCapabilityReason(capability, t) : undefined}
                     className="p-3 border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 hover:border-gray-300 dark:hover:border-gray-600 transition-all text-left disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <div className="flex items-center gap-2 mb-1">
@@ -843,7 +852,7 @@ export default function EmergencyKit() {
                       <span className="font-medium text-gray-800 dark:text-gray-100">{fixTitle(type)}</span>
                     </div>
                     <p className="text-sm text-gray-600 dark:text-gray-300 line-clamp-2">
-                      {unsupported ? capability?.reason ?? t("emergency.unsupported") : fixMessage(type)}
+                      {unsupported ? repairCapabilityReason(capability, t) : fixMessage(type)}
                     </p>
                   </button>
                 );
@@ -868,13 +877,13 @@ export default function EmergencyKit() {
                   <input type="checkbox" checked={selected} onChange={() => toggleAutoFixItem(idx)} className="mt-1" />
                   <div>
                     <div className="font-medium text-gray-800 dark:text-gray-100 flex items-center gap-2 flex-wrap">
-                      {fixTitle(action.action_type)}
+                      {repairActionTitle(action, t)}
                       {getRiskBadge(action.risk)}
                       <span className="text-xs font-normal text-gray-500 dark:text-gray-400">
                         {t("emergency.est_seconds", { count: action.estimated_time_seconds })}
                       </span>
                     </div>
-                    <p className="text-sm text-gray-600 dark:text-gray-300">{fixMessage(action.action_type) || action.description}</p>
+                    <p className="text-sm text-gray-600 dark:text-gray-300">{repairActionDescription(action, t)}</p>
                     {action.action_type === "switch_dns" && dnsTargets && (
                       <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">{t("emergency.switch_dns_targets", { servers: dnsTargets })}</p>
                     )}
